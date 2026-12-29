@@ -6,7 +6,7 @@ are still pending. Record phone model, Android version, network and audio route.
 
 ## Install and baseline
 
-1. Install SoundMesh-1.1-test.apk on every test phone. The launcher says SoundMesh Test;
+1. Install SoundMesh-1.1.0.apk on every test phone. The launcher says SoundMesh Test;
    its separate `.test` app ID keeps the existing SoundMesh installation intact.
 2. Stop any older SoundMesh instance so it does not compete for the same UDP ports.
 3. Put two phones on the same Wi-Fi or hotspot. Avoid guest/client-isolated networks.

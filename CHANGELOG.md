@@ -2,7 +2,9 @@
 
 All notable changes to SoundMesh are documented here.
 
-## 1.1-test — 2026-10-04
+## 1.1.0 — unreleased
+
+First tested on 2026-10-04 as the 1.1-test build.
 
 - Four-timestamp clock synchronization with network-delay compensation and a low-jitter sample filter.
 - Auto-Sync buffer changes no longer overwrite clock offsets or reset duplicate-frame protection.
@@ -14,7 +16,7 @@ All notable changes to SoundMesh are documented here.
 - Unit tests must pass before APK publication; clock/session and service-lifetime regressions covered.
 - Version code incremented to 2. Hardware sync and Bluetooth latency remain device-test items.
 
-## Unreleased
+## 1.0.0
 
 ### Added
 - Project README, MIT LICENSE, CONTRIBUTING guide

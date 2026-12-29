@@ -49,12 +49,12 @@ jobs:
           path: .android-test/debug.keystore
           key: soundmesh-test-signing-v1
       - name: Name test APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk SoundMesh-1.1-test.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk SoundMesh-1.1.0.apk
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: soundmesh-debug-apk
-          path: SoundMesh-1.1-test.apk
+          path: SoundMesh-1.1.0.apk
           if-no-files-found: error
           retention-days: 90
       - name: Upload test reports
@@ -68,12 +68,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref == 'refs/heads/main' && format('apk-{0}', github.run_number) || format('test-apk-{0}', github.run_number) }}
-          name: SoundMesh 1.1 test build ${{ github.run_number }}
-          files: SoundMesh-1.1-test.apk
+          name: SoundMesh 1.1.0 build ${{ github.run_number }}
+          files: SoundMesh-1.1.0.apk
           prerelease: ${{ github.ref != 'refs/heads/main' }}
           make_latest: false
           body: |
-            SoundMesh 1.1 testing APK (debug-signed). Install on every phone in the mesh.
+            SoundMesh 1.1.0 APK (debug-signed). Install on every phone in the mesh.
             Clock handshake, foreground capture lifecycle, service-owned engines, restart recovery and required regression tests.
             Start with Party Beats on two phones using the same Wi-Fi/hotspot, then test system audio, screen-off playback and reconnecting.
             Capturing another app requires Android 10+ and that app allowing playback capture.
