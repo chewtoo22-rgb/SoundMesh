@@ -47,7 +47,9 @@ class MeshAudioReceiver(
     private val onChirpReceived: () -> Unit,
     private val onMasterStatsReceived: (MasterSystemStats) -> Unit = {},
     private val onDisconnectedFromMaster: () -> Unit = {},
-    private val onSpeakerTuningReceived: (SpatialZone, AudioProfile, EqualizerSettings, SpeakerChannel, Int, Float, Boolean) -> Unit = { _, _, _, _, _, _, _ -> }
+    private val onSpeakerTuningReceived: (SpatialZone, AudioProfile, EqualizerSettings, SpeakerChannel, Int, Float, Boolean) -> Unit = { _, _, _, _, _, _, _ -> },
+    /** Called (rate limited) when packets are dropped for an authentication reason. */
+    private val onAuthRejected: (senderIp: String, reason: AuthFailure) -> Unit = { _, _ -> }
 ) {
     val speakerId = UUID.randomUUID().toString().take(8)
     val speakerName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
@@ -70,16 +72,51 @@ class MeshAudioReceiver(
     // condition from turning latency into an ever-growing audio delay.
     private val playoutQueue = PriorityBlockingQueue<ScheduledAudioChunk>(48)
 
+    /** Join challenge, master lock and replay filter; see [MasterJoinGate]. */
+    private val joinGate = MasterJoinGate()
+    private val lastAuthReportNanos = java.util.concurrent.ConcurrentHashMap<AuthFailure, Long>()
+
+    /**
+     * Mesh key from the pairing code. While null this speaker sends nothing and
+     * ignores every packet: there is no unauthenticated mode. Changing it drops the
+     * current master so only a sender holding the new key can be accepted.
+     */
+    @Volatile var auth: MeshAuth? = null
+        set(value) {
+            val wasConnected = masterConnected
+            field = value
+            // A master learned under the old key is forgotten (new challenge, no lock,
+            // no replay state); a pinned IP is kept.
+            joinGate.reset()
+            if (masterLearnedFromPacket) masterIpAddress = null
+            resetTimeline()
+            masterConnected = false
+            if (wasConnected) onDisconnectedFromMaster()
+        }
+
     val dspEngine = AudioDspEngine(MeshProtocol.SAMPLE_RATE)
 
 
     var currentChannel: SpeakerChannel = SpeakerChannel.STEREO_ALL
     var localVolume: Float = 0.90f
     var localLatencyTrimMs: Int = 0
-    var masterIpAddress: String? = null
+    /** True when [masterIpAddress] was learned from the master that answered the join challenge, not pinned. */
+    @Volatile private var masterLearnedFromPacket = false
+
+    @Volatile private var masterIp: String? = null
+
+    /**
+     * A pinned master IP (set by the user) filters other senders; a learned one does not.
+     * Setting it makes the speaker join again (new challenge, no lock on a sender id), so
+     * the lock is always on an authenticated sender id, never on an address.
+     */
+    var masterIpAddress: String?
+        get() = masterIp
         set(value) {
-            if (field != value) {
-                field = value
+            masterLearnedFromPacket = false
+            joinGate.reset()
+            if (masterIp != value) {
+                masterIp = value
                 resetTimeline()
                 masterConnected = false
                 lastMasterPacketNanos = 0L
@@ -212,11 +249,26 @@ class MeshAudioReceiver(
                 try {
                     if (masterConnected && System.nanoTime() - lastMasterPacketNanos > 8_000_000_000L) {
                         masterConnected = false
+                        // Join again from scratch (new challenge, no lock, no replay state).
+                        // Otherwise a master whose counter went backwards across a restart
+                        // (wall clock stepped back) would be dropped as REPLAY until this
+                        // speaker restarts. Re-joining still needs a live, keyed master.
+                        joinGate.reset()
+                        if (masterLearnedFromPacket) {
+                            masterLearnedFromPacket = false
+                            masterIp = null
+                        }
                         resetTimeline()
                         onDisconnectedFromMaster()
                     }
+                    val meshAuth = auth
+                    if (meshAuth == null) {
+                        // Unpaired: stay silent on the network until a code is entered.
+                        Thread.sleep(2000)
+                        continue
+                    }
                     val telemetry = SystemStatsProvider.getTelemetry(context)
-                    val announceBytes = MeshProtocol.createAnnouncePacket(
+                    val announceBytes = meshAuth.seal(MeshProtocol.createAnnouncePacket(
                         speakerId = speakerId,
                         speakerName = speakerName,
                         battery = telemetry.batteryPercent,
@@ -226,8 +278,9 @@ class MeshAudioReceiver(
                         volumePercent = (localVolume * 100).toInt(),
                         isMuted = false,
                         channel = currentChannel.name,
-                        deviceModel = telemetry.deviceModel
-                    )
+                        deviceModel = telemetry.deviceModel,
+                        joinChallenge = joinGate.challenge
+                    ))
 
                     masterIpAddress?.let { ipStr ->
                         try {
@@ -273,20 +326,57 @@ class MeshAudioReceiver(
     private fun processIncomingPacket(packet: DatagramPacket) {
         val length = packet.length
         if (length < MeshProtocol.HEADER_SIZE) return
+        val senderIp = packet.address?.hostAddress ?: return
+        // A pinned master IP filters everyone else before any crypto.
+        val pinnedIp = masterIpAddress.takeUnless { masterLearnedFromPacket }
+        if (pinnedIp != null && pinnedIp != senderIp) return
+        // Once locked, cheaply drop packets that claim another sender before spending a MAC.
+        // The claim is unauthenticated; the authoritative check is after open().
+        val lockedSender = joinGate.lockedSenderId
+        if (lockedSender != null) {
+            val claimed = MeshAuth.claimedSenderId(packet.data, packet.offset, length)
+            if (claimed != null && claimed != lockedSender) return
+        }
 
-        val byteBuf = ByteBuffer.wrap(packet.data, packet.offset, length).order(ByteOrder.BIG_ENDIAN)
-        if (byteBuf.get() != MeshProtocol.MAGIC_BYTE_1 || byteBuf.get() != MeshProtocol.MAGIC_BYTE_2) return
+        val meshAuth = auth ?: run {
+            if (MeshProtocol.isValidMagic(packet.data, packet.offset)) reportAuthRejected(senderIp, AuthFailure.NOT_PAIRED)
+            return
+        }
+        val opened = when (val result = meshAuth.open(packet.data, packet.offset, length)) {
+            is OpenResult.Ok -> result
+            is OpenResult.Rejected -> {
+                if (result.reason != AuthFailure.MALFORMED) reportAuthRejected(senderIp, result.reason)
+                return
+            }
+        }
+        val header = opened.header
+        val type = header.type
+        // Only master-to-speaker messages; another paired speaker's announce or pong
+        // must not make this phone lock onto it.
+        if (type !in MASTER_MESSAGE_TYPES) return
+        // Until locked, only a ping echoing this speaker's current join challenge gets
+        // through, so recorded traffic cannot make a freshly started speaker act on it.
+        val admission = joinGate.admit(
+            type, opened.senderId, opened.authSeq, packet.data, opened.payloadOffset, header.payloadLength
+        )
+        when (admission) {
+            is MasterJoinGate.Admission.Dropped -> {
+                admission.reason?.let { reportAuthRejected(senderIp, it) }
+                return
+            }
+            is MasterJoinGate.Admission.Accepted -> if (admission.newlyLocked && masterIp == null) {
+                // Learned from the live, challenge-answering master; not a filter.
+                masterLearnedFromPacket = true
+                masterIp = senderIp
+                resetTimeline()
+            }
+        }
 
-        val type = byteBuf.get()
-        byteBuf.get()
-        val seq = byteBuf.getLong()
-        val timestamp = byteBuf.getLong()
-        val payloadLen = byteBuf.getShort().toInt()
-        if (payloadLen < 0 || payloadLen > byteBuf.remaining()) return
+        val seq = header.seq
+        val timestamp = header.timestampNanos
+        val payloadLen = header.payloadLength
+        val byteBuf = ByteBuffer.wrap(packet.data, opened.payloadOffset, payloadLen).order(ByteOrder.BIG_ENDIAN)
 
-        val senderIp = packet.address.hostAddress
-        if (senderIp == null || (masterIpAddress != null && masterIpAddress != senderIp)) return
-        if (masterIpAddress == null) masterIpAddress = senderIp
         lastMasterPacketNanos = System.nanoTime()
         if (!masterConnected) {
             masterConnected = true
@@ -314,17 +404,10 @@ class MeshAudioReceiver(
 
                 try {
                     val localSendNanos = System.nanoTime()
-                    val pongPayload = "$speakerId|$localReceiveNanos|$localSendNanos".toByteArray(Charsets.UTF_8)
-                    val pongBuf = ByteBuffer.allocate(MeshProtocol.HEADER_SIZE + pongPayload.size).order(ByteOrder.BIG_ENDIAN)
-                    pongBuf.put(MeshProtocol.MAGIC_BYTE_1)
-                    pongBuf.put(MeshProtocol.MAGIC_BYTE_2)
-                    pongBuf.put(MeshProtocol.TYPE_SYNC_PONG)
-                    pongBuf.put(0.toByte())
-                    pongBuf.putLong(seq)
-                    pongBuf.putLong(timestamp)
-                    pongBuf.putShort(pongPayload.size.toShort())
-                    pongBuf.put(pongPayload)
-                    audioSocket?.send(DatagramPacket(pongBuf.array(), pongBuf.array().size, packet.address, MeshProtocol.DISCOVERY_PORT))
+                    val pong = meshAuth.seal(
+                        MeshProtocol.createSyncPongPacket(speakerId, localReceiveNanos, localSendNanos, seq, timestamp)
+                    )
+                    audioSocket?.send(DatagramPacket(pong, pong.size, packet.address, MeshProtocol.DISCOVERY_PORT))
                 } catch (_: Exception) {}
             }
 
@@ -472,6 +555,21 @@ class MeshAudioReceiver(
         }
     }
 
+    private fun reportAuthRejected(senderIp: String, reason: AuthFailure) {
+        if (reason == AuthFailure.REPLAY) {
+            // Duplicates are normal (e.g. a speaker's announce arrives by unicast and
+            // multicast); dropping them is the whole point, so they are not a user error.
+            Log.v("MeshReceiver", "Dropped duplicate/replayed packet from $senderIp")
+            return
+        }
+        val now = System.nanoTime()
+        val last = lastAuthReportNanos[reason]
+        if (last != null && now - last < AUTH_REPORT_INTERVAL_NANOS) return
+        lastAuthReportNanos[reason] = now
+        Log.w("MeshReceiver", "Dropped packet from $senderIp: $reason")
+        onAuthRejected(senderIp, reason)
+    }
+
     private fun playAudioWithChannelProcessing(audioBytes: ByteArray) {
         val track = audioTrack ?: return
         val stereoFrames = audioBytes.size / 4
@@ -552,5 +650,24 @@ class MeshAudioReceiver(
         } catch (e: Exception) {
             Log.e("MeshReceiver", "Error stopping receiver", e)
         }
+    }
+
+    private companion object {
+        const val AUTH_REPORT_INTERVAL_NANOS = 5_000_000_000L
+
+        val MASTER_MESSAGE_TYPES = setOf(
+            MeshProtocol.TYPE_AUDIO_DATA,
+            MeshProtocol.TYPE_SYNC_PING,
+            MeshProtocol.TYPE_MASTER_BEACON,
+            MeshProtocol.TYPE_COMMAND_VOLUME,
+            MeshProtocol.TYPE_COMMAND_PLAYSTATE,
+            MeshProtocol.TYPE_IDENTIFY_CHIRP,
+            MeshProtocol.TYPE_AUTO_SYNC_ALIGN,
+            MeshProtocol.TYPE_CONFIG_UPDATE,
+            MeshProtocol.TYPE_MASTER_STATS,
+            MeshProtocol.TYPE_SPEAKER_TUNING_UPDATE,
+            MeshProtocol.TYPE_CLOCK_SYNC,
+            MeshProtocol.TYPE_STREAM_SESSION
+        )
     }
 }

@@ -10,12 +10,19 @@ import java.nio.ByteOrder
  * ```
  * magic[2] = 'S''M'
  * type[1]
- * flags[1]
+ * flags[1]            // high nibble = protocol version, bit 0 = authenticated
  * seq[8]
  * timestampNanos[8]   // PTS / event time
  * payloadLen[2]
  * payload[payloadLen]
+ * senderId[8]        // protocol v2: random per-install sender identity (see MeshAuth)
+ * authSeq[8]          // protocol v2: per-sender replay counter (see MeshAuth)
+ * mac[32]             // protocol v2: HMAC-SHA256 over every byte before it
  * ```
+ *
+ * The `create*` builders return an unsigned packet. Every packet that goes on the
+ * wire in 1.2+ is passed through [MeshAuth.seal], which sets the v2 flags and
+ * appends the trailer. Receivers only act on packets that [MeshAuth.open] accepts.
  */
 object MeshProtocol {
     const val MULTICAST_GROUP = "239.255.42.99"
@@ -48,8 +55,36 @@ object MeshProtocol {
 
     /** magic(2) + type(1) + flags(1) + seq(8) + timestamp(8) + payloadLen(2) */
     const val HEADER_SIZE = 22
-    const val MAX_PACKET_SIZE = HEADER_SIZE + AUDIO_PAYLOAD_SIZE + 64
+    const val FLAGS_OFFSET = 3
+
+    /**
+     * Wire protocol version carried in the high nibble of the flags byte.
+     * SoundMesh 1.0/1.1 always sent flags = 0 (version 0, unauthenticated).
+     */
+    const val PROTOCOL_VERSION = 2
+    const val FLAG_AUTHENTICATED: Int = 0x01
+    const val AUTH_SENDER_ID_SIZE = 8
+    const val AUTH_SEQ_SIZE = 8
+    const val MAC_SIZE = 32
+    const val AUTH_TRAILER_SIZE = AUTH_SENDER_ID_SIZE + AUTH_SEQ_SIZE + MAC_SIZE
+
+    const val MAX_PACKET_SIZE = HEADER_SIZE + AUDIO_PAYLOAD_SIZE + AUTH_TRAILER_SIZE + 64
     const val MAX_PAYLOAD_LENGTH = 32_000 // soft cap for text control packets
+
+    /** Hex digits in a speaker's join challenge (a random 64-bit value, see MasterJoinGate). */
+    const val JOIN_CHALLENGE_LENGTH = 16
+
+    /** True for exactly [JOIN_CHALLENGE_LENGTH] lower-case hex digits. */
+    fun isJoinChallenge(value: String): Boolean =
+        value.length == JOIN_CHALLENGE_LENGTH && value.all { it in '0'..'9' || it in 'a'..'f' }
+
+    /**
+     * Master to one speaker, unicast. The payload echoes the join challenge from that
+     * speaker's latest announce (empty if none yet); an unlocked speaker only accepts a
+     * master after a ping that echoes its current challenge.
+     */
+    fun createSyncPingPacket(seq: Long, joinChallenge: String): ByteArray =
+        packetWithUtf8Payload(TYPE_SYNC_PING, joinChallenge, seq = seq)
 
     data class Header(
         val type: Byte,
@@ -108,6 +143,9 @@ object MeshProtocol {
         return Header(type, flags, seq, timestampNanos, payloadLength)
     }
 
+    /** Protocol version encoded in a flags byte (0 for SoundMesh 1.0/1.1 packets). */
+    fun protocolVersion(flags: Byte): Int = (flags.toInt() and 0xF0) ushr 4
+
     fun isValidMagic(data: ByteArray, offset: Int = 0): Boolean {
         return offset >= 0 && offset <= data.size && data.size - offset >= 2 &&
             data[offset] == MAGIC_BYTE_1 &&
@@ -126,6 +164,22 @@ object MeshProtocol {
         buffer.put(audioBytes, offset, safeLen)
         return buffer.array()
     }
+
+    /** Speaker reply to TYPE_SYNC_PING; the header echoes the ping sequence and send time. */
+    fun createSyncPongPacket(
+        speakerId: String,
+        speakerReceiveNanos: Long,
+        speakerSendNanos: Long,
+        pingSeq: Long,
+        pingTimestampNanos: Long
+    ): ByteArray = packetWithUtf8Payload(
+        type = TYPE_SYNC_PONG,
+        payload = "$speakerId|$speakerReceiveNanos|$speakerSendNanos",
+        seq = pingSeq,
+        timestampNanos = pingTimestampNanos
+    )
+
+    fun createIdentifyChirpPacket(): ByteArray = packetWithUtf8Payload(TYPE_IDENTIFY_CHIRP, "")
 
     fun createAutoSyncPacket(masterSendNanoTime: Long, delayOffsetMs: Int): ByteArray {
         return packetWithUtf8Payload(
@@ -202,7 +256,9 @@ object MeshProtocol {
         volumePercent: Int = 90,
         isMuted: Boolean = false,
         channel: String = "STEREO_ALL",
-        deviceModel: String = "Satellite Speaker"
+        deviceModel: String = "Satellite Speaker",
+        /** Last field so a '|' in a device name cannot shift it; the master echoes it in pings. */
+        joinChallenge: String = ""
     ): ByteArray {
         val payload = listOf(
             speakerId,
@@ -214,7 +270,8 @@ object MeshProtocol {
             volumePercent.toString(),
             isMuted.toString(),
             channel,
-            deviceModel
+            deviceModel,
+            joinChallenge
         ).joinToString("|")
         return packetWithUtf8Payload(TYPE_ANNOUNCE_SPEAKER, payload)
     }

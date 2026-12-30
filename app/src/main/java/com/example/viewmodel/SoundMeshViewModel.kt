@@ -15,8 +15,11 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.capture.SystemAudioCaptureManager
+import com.example.audio.mesh.AuthFailure
 import com.example.audio.mesh.MeshAudioBroadcaster
 import com.example.audio.mesh.MeshAudioReceiver
+import com.example.audio.mesh.PairingCode
+import com.example.audio.mesh.PairingStore
 import com.example.audio.synth.SynthMode
 import com.example.model.AudioProfile
 import com.example.model.AudioSourceType
@@ -53,6 +56,8 @@ class SoundMeshViewModel(
 
     private var broadcaster: MeshAudioBroadcaster? = null
     private var receiver: MeshAudioReceiver? = null
+    // Declared before init {} because restartMesh() needs it during construction.
+    private val pairingStore = PairingStore(application)
     private var audioCaptureManager: SystemAudioCaptureManager? = null
 
     private var activeMediaProjection: MediaProjection? = null
@@ -200,6 +205,7 @@ class SoundMeshViewModel(
         receiver = null
 
         broadcaster?.stop()
+        val masterCode = pairingStore.masterCode()
         broadcaster = MeshAudioBroadcaster(
             context = getApplication(),
             onSpeakerDiscovered = { speaker ->
@@ -230,8 +236,10 @@ class SoundMeshViewModel(
                 _state.update {
                     it.copy(liveRmsLevel = rms, liveFrequencyBands = bands)
                 }
-            }
+            },
+            onAuthRejected = ::reportAuthProblem
         ).apply {
+            auth = pairingStore.authFor(masterCode)
             hostIpAddress = _state.value.hostIpAddress
             nowPlayingCustomTitle = _state.value.nowPlayingTrackTitle
             nowPlayingCustomArtist = _state.value.nowPlayingTrackArtist
@@ -245,6 +253,7 @@ class SoundMeshViewModel(
             it.copy(
                 role = DeviceRole.MASTER,
                 isAudioEngineRunning = true,
+                pairingCode = PairingCode.format(masterCode),
                 statusMessage = "Master Controller Active"
             )
         }
@@ -260,6 +269,7 @@ class SoundMeshViewModel(
         audioCaptureManager?.stopCapture()
 
         receiver?.stop()
+        val speakerCode = pairingStore.speakerCode()
         receiver = MeshAudioReceiver(
             context = getApplication(),
             onDisconnectedFromMaster = {
@@ -312,8 +322,10 @@ class SoundMeshViewModel(
                         )
                     }
                 }
-            }
+            },
+            onAuthRejected = ::reportAuthProblem
         ).apply {
+            auth = speakerCode?.let(pairingStore::authFor)
             currentChannel = _state.value.localChannel
             localVolume = _state.value.localVolume
             localLatencyTrimMs = _state.value.localLatencyTrimMs
@@ -324,7 +336,12 @@ class SoundMeshViewModel(
             it.copy(
                 role = DeviceRole.SPEAKER,
                 isAudioEngineRunning = true,
-                statusMessage = "Satellite Speaker Ready"
+                speakerPairingCode = speakerCode?.let(PairingCode::format),
+                statusMessage = if (speakerCode == null) {
+                    "Enter the pairing code shown on the master"
+                } else {
+                    "Satellite Speaker Ready"
+                }
             )
         }
     }
@@ -861,6 +878,52 @@ class SoundMeshViewModel(
             )
         }
         receiver?.masterIpAddress = normalizedIp
+    }
+
+    /** Master: issue a new pairing code. Every speaker must enter the new code. */
+    fun regeneratePairingCode() {
+        val code = pairingStore.regenerateMasterCode()
+        broadcaster?.auth = pairingStore.authFor(code)
+        _state.update {
+            it.copy(
+                pairingCode = PairingCode.format(code),
+                statusMessage = "New pairing code. Enter it on every speaker."
+            )
+        }
+    }
+
+    /** Speaker: save the code typed from the master's pairing screen. */
+    fun setSpeakerPairingCode(input: String) {
+        val code = pairingStore.setSpeakerCode(input)
+        if (code == null) {
+            _state.update {
+                it.copy(statusMessage = "Pairing codes are 12 letters and numbers, like K7QF-2MXD-9RTA")
+            }
+            return
+        }
+        receiver?.auth = pairingStore.authFor(code)
+        _state.update {
+            it.copy(
+                speakerPairingCode = PairingCode.format(code),
+                isConnectedToMaster = false,
+                statusMessage = "Pairing code saved. Waiting for the master..."
+            )
+        }
+    }
+
+    private fun reportAuthProblem(senderIp: String, reason: AuthFailure) {
+        val message = when (reason) {
+            AuthFailure.NOT_PAIRED -> "A master at $senderIp is active. Enter its pairing code to join."
+            AuthFailure.UNAUTHENTICATED ->
+                "Ignoring $senderIp: it runs SoundMesh 1.1 or older, without pairing. Update every phone to 1.2."
+            AuthFailure.UNSUPPORTED_VERSION ->
+                "Ignoring $senderIp: it runs a newer SoundMesh protocol. Update this phone."
+            AuthFailure.BAD_MAC -> "Ignoring $senderIp: pairing code does not match. Check the code on the master."
+            AuthFailure.STALE ->
+                "Ignoring $senderIp: its clock differs from this phone by over 10 minutes. Turn on automatic date and time."
+            AuthFailure.REPLAY, AuthFailure.MALFORMED -> return
+        }
+        viewModelScope.launch { _state.update { it.copy(statusMessage = message) } }
     }
 
     override fun onCleared() {

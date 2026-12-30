@@ -112,6 +112,7 @@ fun MasterControllerScreen(
     onRemoveSpeaker: (String) -> Unit,
     onAddDemoSpeaker: () -> Unit,
     onSwitchToSpeakerMode: () -> Unit,
+    onRegeneratePairingCode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showPairingDialog by remember { mutableStateOf(false) }
@@ -122,6 +123,8 @@ fun MasterControllerScreen(
             port = 9876,
             connectedCount = state.connectedSpeakers.size,
             maxSpeakers = state.maxSpeakers,
+            pairingCode = state.pairingCode,
+            onRegenerateCode = onRegeneratePairingCode,
             onDismiss = { showPairingDialog = false }
         )
     }

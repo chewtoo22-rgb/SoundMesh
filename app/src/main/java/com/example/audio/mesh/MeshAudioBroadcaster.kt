@@ -31,7 +31,9 @@ class MeshAudioBroadcaster(
     private val context: Context,
     private val onSpeakerDiscovered: (SpeakerDevice) -> Unit,
     private val onSpeakerLatencyUpdated: (String, Long) -> Unit,
-    private val onAudioLevelUpdated: (Float, List<Float>) -> Unit
+    private val onAudioLevelUpdated: (Float, List<Float>) -> Unit,
+    /** Called (rate limited) when a speaker's packets fail authentication. */
+    private val onAuthRejected: (senderIp: String, reason: AuthFailure) -> Unit = { _, _ -> }
 ) {
     private val isRunning = AtomicBoolean(false)
     private val isPlaying = AtomicBoolean(false)
@@ -39,6 +41,30 @@ class MeshAudioBroadcaster(
     private val pingSequence = AtomicLong(0)
     private val sessionId = UUID.randomUUID().toString()
     private val clockFilters = ConcurrentHashMap<String, ClockSync.Filter>()
+    /** Each speaker's latest join challenge (from its authenticated announce), echoed in pings. */
+    private val speakerChallenges = ConcurrentHashMap<String, String>()
+    // Forget a speaker's counter after 30 s without an accepted packet, so a speaker whose
+    // clock was stepped back across a restart can join again without restarting the master.
+    private val replayGuard = ReplayGuard(idleResetNanos = 30_000_000_000L)
+    private val lastAuthReportNanos = ConcurrentHashMap<AuthFailure, Long>()
+
+    /**
+     * Mesh key from this master's pairing code. Every outgoing packet is sealed with
+     * it and every incoming packet must verify against it. While null nothing is sent.
+     * Changing it forgets all speakers: they must re-pair with the new code.
+     */
+    @Volatile var auth: MeshAuth? = null
+        set(value) {
+            field = value
+            replayGuard.clear()
+            registeredSpeakers.values.forEach { onSpeakerDiscovered(it.copy(isConnected = false)) }
+            registeredSpeakers.clear()
+            clockFilters.clear()
+            speakerChallenges.clear()
+        }
+
+    /** Returns the v2 packet to send, or null when unpaired (send nothing). */
+    private fun seal(packet: ByteArray): ByteArray? = auth?.seal(packet)
 
     private var broadcastSocket: DatagramSocket? = null
     private var multicastSocket: MulticastSocket? = null
@@ -192,7 +218,7 @@ class MeshAudioBroadcaster(
             masterGain = effectiveMasterVol
         )
 
-        val packetBytes = MeshProtocol.createAudioPacket(seq, presentationTimestampNanos, processedPcm, 0, length)
+        val packetBytes = seal(MeshProtocol.createAudioPacket(seq, presentationTimestampNanos, processedPcm, 0, length)) ?: return
 
         // Audio is multicast once. Sending the same PCM frame by multicast AND unicast
         // causes every receiver to enqueue two copies, which sounds like an echo/doubling.
@@ -215,102 +241,113 @@ class MeshAudioBroadcaster(
                     val packet = DatagramPacket(receiveBuffer, receiveBuffer.size)
                     socket.receive(packet)
 
-                    val length = packet.length
-                    if (length >= MeshProtocol.HEADER_SIZE) {
-                        val byteBuf = ByteBuffer.wrap(receiveBuffer, 0, length).order(ByteOrder.BIG_ENDIAN)
-                        val magic1 = byteBuf.get()
-                        val magic2 = byteBuf.get()
-                        if (magic1 == MeshProtocol.MAGIC_BYTE_1 && magic2 == MeshProtocol.MAGIC_BYTE_2) {
-                            val type = byteBuf.get()
-                            byteBuf.get()
-                            val packetSequence = byteBuf.getLong()
-                            val packetTimestampNanos = byteBuf.getLong()
-                            val payloadLen = byteBuf.getShort().toInt()
-                            if (payloadLen < 0 || payloadLen > byteBuf.remaining()) continue
+                    val senderIp = packet.address?.hostAddress ?: continue
+                    val meshAuth = auth ?: continue
+                    val opened = when (val result = meshAuth.open(packet.data, packet.offset, packet.length)) {
+                        is OpenResult.Ok -> result
+                        is OpenResult.Rejected -> {
+                            if (result.reason != AuthFailure.MALFORMED) reportAuthRejected(senderIp, result.reason)
+                            continue
+                        }
+                    }
+                    val type = opened.header.type
+                    // This socket also hears the master's own multicast; only speaker messages matter.
+                    if (type != MeshProtocol.TYPE_ANNOUNCE_SPEAKER && type != MeshProtocol.TYPE_SYNC_PONG) continue
+                    // Keyed by the authenticated sender id: a captured announce re-sent from
+                    // another address is still a duplicate and cannot move a speaker's IP.
+                    val replay = replayGuard.check(opened.senderId, opened.authSeq)
+                    if (replay != null) {
+                        reportAuthRejected(senderIp, replay)
+                        continue
+                    }
+                    val packetSequence = opened.header.seq
+                    val packetTimestampNanos = opened.header.timestampNanos
+                    val payloadBytes = packet.data.copyOfRange(
+                        opened.payloadOffset, opened.payloadOffset + opened.header.payloadLength
+                    )
 
-                            val payloadBytes = ByteArray(payloadLen)
-                            byteBuf.get(payloadBytes)
+                    when (type) {
+                        MeshProtocol.TYPE_ANNOUNCE_SPEAKER -> {
+                            val info = String(payloadBytes, Charsets.UTF_8).split("|")
+                            val id = info.getOrNull(0) ?: packet.address.hostAddress ?: "speaker"
+                            val name = info.getOrNull(1) ?: "Satellite Speaker"
+                            val battery = info.getOrNull(2)?.toIntOrNull() ?: 85
+                            val isCharging = info.getOrNull(3)?.toBooleanStrictOrNull() ?: false
+                            val wifiDbm = info.getOrNull(4)?.toIntOrNull() ?: -52
+                            val wifiLevel = info.getOrNull(5)?.toIntOrNull() ?: 4
+                            val volumePercent = info.getOrNull(6)?.toIntOrNull() ?: 90
+                            val isMuted = info.getOrNull(7)?.toBooleanStrictOrNull() ?: false
+                            val channelStr = info.getOrNull(8)
+                            val deviceModel = info.getOrNull(9) ?: "Satellite Phone"
+                            val ip = packet.address.hostAddress ?: "127.0.0.1"
 
-                            when (type) {
-                                MeshProtocol.TYPE_ANNOUNCE_SPEAKER -> {
-                                    val info = String(payloadBytes, Charsets.UTF_8).split("|")
-                                    val id = info.getOrNull(0) ?: packet.address.hostAddress ?: "speaker"
-                                    val name = info.getOrNull(1) ?: "Satellite Speaker"
-                                    val battery = info.getOrNull(2)?.toIntOrNull() ?: 85
-                                    val isCharging = info.getOrNull(3)?.toBooleanStrictOrNull() ?: false
-                                    val wifiDbm = info.getOrNull(4)?.toIntOrNull() ?: -52
-                                    val wifiLevel = info.getOrNull(5)?.toIntOrNull() ?: 4
-                                    val volumePercent = info.getOrNull(6)?.toIntOrNull() ?: 90
-                                    val isMuted = info.getOrNull(7)?.toBooleanStrictOrNull() ?: false
-                                    val channelStr = info.getOrNull(8)
-                                    val deviceModel = info.getOrNull(9) ?: "Satellite Phone"
-                                    val ip = packet.address.hostAddress ?: "127.0.0.1"
+                            val existing = registeredSpeakers[id]
+                            val channel = existing?.channel ?: channelStr?.let {
+                                try { SpeakerChannel.valueOf(it) } catch (_: Exception) { null }
+                            } ?: assignAutoChannel(registeredSpeakers.size)
 
-                                    val existing = registeredSpeakers[id]
-                                    val channel = existing?.channel ?: channelStr?.let {
-                                        try { SpeakerChannel.valueOf(it) } catch (_: Exception) { null }
-                                    } ?: assignAutoChannel(registeredSpeakers.size)
+                            val speaker = existing?.copy(
+                                name = if (existing.name.isNotBlank()) existing.name else name,
+                                ipAddress = ip,
+                                batteryPercent = battery,
+                                isCharging = isCharging,
+                                wifiSignalDbm = wifiDbm,
+                                wifiSignalLevel = wifiLevel,
+                                volume = (volumePercent / 100f).coerceIn(0f, 1f),
+                                isMuted = isMuted,
+                                deviceModel = deviceModel,
+                                isConnected = true,
+                                lastSeenTimestamp = System.currentTimeMillis()
+                            ) ?: SpeakerDevice(
+                                id = id,
+                                name = name,
+                                ipAddress = ip,
+                                port = MeshProtocol.AUDIO_PORT,
+                                batteryPercent = battery,
+                                isCharging = isCharging,
+                                wifiSignalDbm = wifiDbm,
+                                wifiSignalLevel = wifiLevel,
+                                volume = (volumePercent / 100f).coerceIn(0f, 1f),
+                                isMuted = isMuted,
+                                deviceModel = deviceModel,
+                                channel = channel
+                            )
 
-                                    val speaker = existing?.copy(
-                                        name = if (existing.name.isNotBlank()) existing.name else name,
-                                        ipAddress = ip,
-                                        batteryPercent = battery,
-                                        isCharging = isCharging,
-                                        wifiSignalDbm = wifiDbm,
-                                        wifiSignalLevel = wifiLevel,
-                                        volume = (volumePercent / 100f).coerceIn(0f, 1f),
-                                        isMuted = isMuted,
-                                        deviceModel = deviceModel,
-                                        isConnected = true,
-                                        lastSeenTimestamp = System.currentTimeMillis()
-                                    ) ?: SpeakerDevice(
-                                        id = id,
-                                        name = name,
-                                        ipAddress = ip,
-                                        port = MeshProtocol.AUDIO_PORT,
-                                        batteryPercent = battery,
-                                        isCharging = isCharging,
-                                        wifiSignalDbm = wifiDbm,
-                                        wifiSignalLevel = wifiLevel,
-                                        volume = (volumePercent / 100f).coerceIn(0f, 1f),
-                                        isMuted = isMuted,
-                                        deviceModel = deviceModel,
-                                        channel = channel
-                                    )
-
-                                    if (registeredSpeakers.size < 10 || registeredSpeakers.containsKey(id)) {
-                                        registeredSpeakers[id] = speaker
-                                        onSpeakerDiscovered(speaker)
-                                    }
-                                }
-
-                                MeshProtocol.TYPE_SYNC_PONG -> {
-                                    val masterReceive = System.nanoTime()
-                                    val parts = String(payloadBytes, Charsets.UTF_8).split("|")
-                                    val speakerId = parts[0]
-                                    val speaker = registeredSpeakers[speakerId] ?: continue
-                                    if (speaker.ipAddress != packet.address.hostAddress) continue
-                                    val receive = parts.getOrNull(1)?.toLongOrNull()
-                                    val send = parts.getOrNull(2)?.toLongOrNull()
-                                    val sample = if (receive != null && send != null) {
-                                        ClockSync.measure(packetTimestampNanos, receive, send, masterReceive)
-                                    } else null
-                                    if (sample != null) {
-                                        val best = clockFilters.getOrPut(speakerId) { ClockSync.Filter() }.add(sample)
-                                        val reply = MeshProtocol.packetWithUtf8Payload(
-                                            MeshProtocol.TYPE_CLOCK_SYNC,
-                                            "$speakerId|${best.masterMinusSpeakerNanos}|${best.roundTripNanos}",
-                                            seq = packetSequence
-                                        )
-                                        broadcastSocket?.send(DatagramPacket(reply, reply.size, packet.address, speaker.port))
-                                    }
-                                    val rtt = sample?.roundTripNanos ?: (masterReceive - packetTimestampNanos)
-                                    if (rtt !in 0L..1_000_000_000L) continue
-                                    val latencyMs = (rtt / 2_000_000L).coerceAtLeast(1)
-                                    registeredSpeakers[speakerId] = speaker.copy(latencyMs = latencyMs)
-                                    onSpeakerLatencyUpdated(speakerId, latencyMs)
-                                }
+                            if (registeredSpeakers.size < 10 || registeredSpeakers.containsKey(id)) {
+                                // Last field, so a '|' inside a device name cannot shift it.
+                                info.lastOrNull()
+                                    ?.takeIf { info.size >= 11 && MeshProtocol.isJoinChallenge(it) }
+                                    ?.let { speakerChallenges[id] = it }
+                                registeredSpeakers[id] = speaker
+                                onSpeakerDiscovered(speaker)
                             }
+                        }
+
+                        MeshProtocol.TYPE_SYNC_PONG -> {
+                            val masterReceive = System.nanoTime()
+                            val parts = String(payloadBytes, Charsets.UTF_8).split("|")
+                            val speakerId = parts[0]
+                            val speaker = registeredSpeakers[speakerId] ?: continue
+                            if (speaker.ipAddress != packet.address.hostAddress) continue
+                            val receive = parts.getOrNull(1)?.toLongOrNull()
+                            val send = parts.getOrNull(2)?.toLongOrNull()
+                            val sample = if (receive != null && send != null) {
+                                ClockSync.measure(packetTimestampNanos, receive, send, masterReceive)
+                            } else null
+                            if (sample != null) {
+                                val best = clockFilters.getOrPut(speakerId) { ClockSync.Filter() }.add(sample)
+                                val reply = seal(MeshProtocol.packetWithUtf8Payload(
+                                    MeshProtocol.TYPE_CLOCK_SYNC,
+                                    "$speakerId|${best.masterMinusSpeakerNanos}|${best.roundTripNanos}",
+                                    seq = packetSequence
+                                ))
+                                if (reply != null) broadcastSocket?.send(DatagramPacket(reply, reply.size, packet.address, speaker.port))
+                            }
+                            val rtt = sample?.roundTripNanos ?: (masterReceive - packetTimestampNanos)
+                            if (rtt !in 0L..1_000_000_000L) continue
+                            val latencyMs = (rtt / 2_000_000L).coerceAtLeast(1)
+                            registeredSpeakers[speakerId] = speaker.copy(latencyMs = latencyMs)
+                            onSpeakerLatencyUpdated(speakerId, latencyMs)
                         }
                     }
                 } catch (e: Exception) {
@@ -329,23 +366,31 @@ class MeshAudioBroadcaster(
                     registeredSpeakers.values.filter { now - it.lastSeenTimestamp > 8_000 }.forEach { expired ->
                         registeredSpeakers.remove(expired.id)
                         clockFilters.remove(expired.id)
+                        speakerChallenges.remove(expired.id)
                         onSpeakerDiscovered(expired.copy(isConnected = false))
                     }
-                    val sessionBytes = MeshProtocol.packetWithUtf8Payload(MeshProtocol.TYPE_STREAM_SESSION, sessionId)
+                    // Unpaired masters stay silent; the ViewModel always pairs before start().
+                    val sessionBytes = seal(MeshProtocol.packetWithUtf8Payload(MeshProtocol.TYPE_STREAM_SESSION, sessionId))
+                    if (sessionBytes == null) {
+                        Thread.sleep(1500)
+                        continue
+                    }
 
                     registeredSpeakers.values.forEach { speaker ->
                         try {
                             val ip = InetAddress.getByName(speaker.ipAddress)
                             broadcastSocket?.send(DatagramPacket(sessionBytes, sessionBytes.size, ip, speaker.port))
-                            val pingBytes = MeshProtocol.packetWithUtf8Payload(
-                                MeshProtocol.TYPE_SYNC_PING, "", seq = pingSequence.incrementAndGet())
+                            // Echo the speaker's join challenge: a freshly started speaker accepts
+                            // this master only after such a ping, never from recorded traffic.
+                            val pingBytes = seal(MeshProtocol.createSyncPingPacket(
+                                pingSequence.incrementAndGet(), speakerChallenges[speaker.id] ?: "")) ?: return@forEach
                             val packet = DatagramPacket(pingBytes, pingBytes.size, ip, speaker.port)
                             broadcastSocket?.send(packet)
                         } catch (_: Exception) {}
                     }
 
-                    val beaconBytes = MeshProtocol.createBeaconPacket("Master Controller", hostIpAddress, isPlaying.get())
-                    multicastAddress?.let { mAddr ->
+                    val beaconBytes = seal(MeshProtocol.createBeaconPacket("Master Controller", hostIpAddress, isPlaying.get()))
+                    if (beaconBytes != null) multicastAddress?.let { mAddr ->
                         val packet = DatagramPacket(beaconBytes, beaconBytes.size, mAddr, MeshProtocol.DISCOVERY_PORT)
                         broadcastSocket?.send(packet)
                     }
@@ -362,7 +407,7 @@ class MeshAudioBroadcaster(
                         AudioSourceType.PARTY_MIC -> "Direct Stream • ${latencyMode.title}"
                     }
 
-                    val masterStatsBytes = MeshProtocol.createMasterStatsPacket(
+                    val masterStatsBytes = seal(MeshProtocol.createMasterStatsPacket(
                         deviceName = "Master Host Phone",
                         deviceModel = telemetry.deviceModel,
                         ipAddress = hostIpAddress,
@@ -381,7 +426,7 @@ class MeshAudioBroadcaster(
                         latencyMode = latencyMode.name,
                         activeBitrateKbps = soundQuality.bitrateKbps,
                         connectedSpeakersCount = registeredSpeakers.size
-                    )
+                    )) ?: continue
 
                     multicastAddress?.let { mAddr ->
                         val packet = DatagramPacket(masterStatsBytes, masterStatsBytes.size, mAddr, MeshProtocol.DISCOVERY_PORT)
@@ -419,7 +464,8 @@ class MeshAudioBroadcaster(
         val calculatedDelay = (maxRttLatency.toInt() + headroom).coerceIn(16, 250)
         syncDelayOffsetMs = calculatedDelay
 
-        val alignPacketBytes = MeshProtocol.createAutoSyncPacket(System.nanoTime(), syncDelayOffsetMs)
+        val alignPacketBytes = seal(MeshProtocol.createAutoSyncPacket(System.nanoTime(), syncDelayOffsetMs))
+            ?: return syncDelayOffsetMs
 
         Thread({
             try {
@@ -465,7 +511,7 @@ class MeshAudioBroadcaster(
     }
 
     fun broadcastConfigUpdate() {
-        val configPacketBytes = MeshProtocol.createConfigPacket(latencyMode.name, audioProfile.name)
+        val configPacketBytes = seal(MeshProtocol.createConfigPacket(latencyMode.name, audioProfile.name)) ?: return
         Thread({
             try {
                 multicastAddress?.let { mAddr ->
@@ -506,7 +552,7 @@ class MeshAudioBroadcaster(
 
     fun sendSpeakerTuningUpdate(speaker: SpeakerDevice) {
         registeredSpeakers[speaker.id] = speaker
-        val packetBytes = MeshProtocol.createSpeakerTuningPacket(
+        val packetBytes = seal(MeshProtocol.createSpeakerTuningPacket(
             speakerId = speaker.id,
             channel = speaker.channel.name,
             zoneId = speaker.zone.name,
@@ -521,7 +567,7 @@ class MeshAudioBroadcaster(
             fineTrimMs = speaker.fineTrimMs,
             volume = speaker.volume,
             isMuted = speaker.isMuted
-        )
+        )) ?: return
         Thread({
             try {
                 val ip = InetAddress.getByName(speaker.ipAddress)
@@ -541,21 +587,14 @@ class MeshAudioBroadcaster(
 
     fun removeSpeaker(speakerId: String) {
         registeredSpeakers.remove(speakerId)
+        speakerChallenges.remove(speakerId)
     }
 
     fun sendChirp(speakerId: String) {
         registeredSpeakers[speakerId]?.let { speaker ->
             Thread({
                 try {
-                    val chirpBuffer = ByteBuffer.allocate(MeshProtocol.HEADER_SIZE).order(ByteOrder.BIG_ENDIAN)
-                    chirpBuffer.put(MeshProtocol.MAGIC_BYTE_1)
-                    chirpBuffer.put(MeshProtocol.MAGIC_BYTE_2)
-                    chirpBuffer.put(MeshProtocol.TYPE_IDENTIFY_CHIRP)
-                    chirpBuffer.put(0.toByte())
-                    chirpBuffer.putLong(0L)
-                    chirpBuffer.putLong(System.nanoTime())
-                    chirpBuffer.putShort(0.toShort())
-                    val chirpBytes = chirpBuffer.array()
+                    val chirpBytes = seal(MeshProtocol.createIdentifyChirpPacket()) ?: return@Thread
                     val ip = InetAddress.getByName(speaker.ipAddress)
                     val packet = DatagramPacket(chirpBytes, chirpBytes.size, ip, speaker.port)
                     broadcastSocket?.send(packet)
@@ -564,6 +603,21 @@ class MeshAudioBroadcaster(
                 }
             }).start()
         }
+    }
+
+    private fun reportAuthRejected(senderIp: String, reason: AuthFailure) {
+        if (reason == AuthFailure.REPLAY) {
+            // Duplicates are normal (e.g. a speaker's announce arrives by unicast and
+            // multicast); dropping them is the whole point, so they are not a user error.
+            Log.v("MeshBroadcaster", "Dropped duplicate/replayed packet from $senderIp")
+            return
+        }
+        val now = System.nanoTime()
+        val last = lastAuthReportNanos[reason]
+        if (last != null && now - last < 5_000_000_000L) return
+        lastAuthReportNanos[reason] = now
+        Log.w("MeshBroadcaster", "Dropped packet from $senderIp: $reason")
+        onAuthRejected(senderIp, reason)
     }
 
     fun stop() {
