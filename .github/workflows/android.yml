@@ -7,18 +7,32 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+# Read-only by default. Only the release job below gets write access, and it never runs on pull_request.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      version_name: ${{ steps.version.outputs.version_name }}
     env:
       SOUNDMESH_TEST_KEYSTORE_PATH: ${{ github.workspace }}/.android-test/debug.keystore
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Read versionName from Gradle
+        id: version
+        run: |
+          version_name="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          if ! printf '%s' "$version_name" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._-]*$'; then
+            echo "::error file=app/build.gradle.kts::Could not read a valid versionName (got '$version_name')"
+            exit 1
+          fi
+          echo "versionName=$version_name"
+          echo "version_name=$version_name" >> "$GITHUB_OUTPUT"
+          echo "APK_NAME=SoundMesh-$version_name.apk" >> "$GITHUB_ENV"
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -49,12 +63,12 @@ jobs:
           path: .android-test/debug.keystore
           key: soundmesh-test-signing-v1
       - name: Name test APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk SoundMesh-1.1.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: soundmesh-debug-apk
-          path: SoundMesh-1.1.0.apk
+          path: ${{ env.APK_NAME }}
           if-no-files-found: error
           retention-days: 90
       - name: Upload test reports
@@ -63,17 +77,57 @@ jobs:
         with:
           name: soundmesh-test-reports
           path: app/build/reports/tests/testDebugUnitTest/
+
+  release:
+    # Pull requests (including forks) never publish releases.
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION_NAME: ${{ needs.build.outputs.version_name }}
+      APK_NAME: SoundMesh-${{ needs.build.outputs.version_name }}.apk
+      TAG_NAME: ${{ github.ref == 'refs/heads/main' && format('apk-{0}', github.run_number) || format('test-apk-{0}', github.run_number) }}
+    steps:
+      - name: Download debug APK
+        uses: actions/download-artifact@v4
+        with:
+          name: soundmesh-debug-apk
+      - name: Skip if this release tag already exists
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 200 = exists, 404 = publish; anything else (rate limit, outage) fails the job
+          # instead of being read as "not there" and re-uploading over a release.
+          status="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG_NAME" --silent -i 2>/dev/null | head -n 1 | awk '{print $2}' || true)"
+          case "$status" in
+            200)
+              echo "Release $TAG_NAME already exists (re-run?); not re-publishing it."
+              echo "exists=true" >> "$GITHUB_OUTPUT" ;;
+            404)
+              echo "exists=false" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::Could not check for release $TAG_NAME (HTTP status '${status:-none}')"
+              exit 1 ;;
+          esac
       - name: Publish GitHub Release
-        if: github.event_name != 'pull_request'
+        if: steps.existing.outputs.exists == 'false'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref == 'refs/heads/main' && format('apk-{0}', github.run_number) || format('test-apk-{0}', github.run_number) }}
-          name: SoundMesh 1.1.0 build ${{ github.run_number }}
-          files: SoundMesh-1.1.0.apk
+          tag_name: ${{ env.TAG_NAME }}
+          # Tag the commit this run built. Without it a new tag is created on the default
+          # branch's head: every test-apk-* build of a codex/** branch was tagged on main.
+          target_commitish: ${{ github.sha }}
+          name: SoundMesh ${{ env.VERSION_NAME }} build ${{ github.run_number }}
+          files: ${{ env.APK_NAME }}
+          fail_on_unmatched_files: true
           prerelease: ${{ github.ref != 'refs/heads/main' }}
           make_latest: false
           body: |
-            SoundMesh 1.1.0 APK (debug-signed). Install on every phone in the mesh.
-            Clock handshake, foreground capture lifecycle, service-owned engines, restart recovery and required regression tests.
+            SoundMesh ${{ env.VERSION_NAME }} APK (debug-signed), build ${{ github.run_number }}. Install on every phone in the mesh.
+            See CHANGELOG.md for what changed in this version.
             Start with Party Beats on two phones using the same Wi-Fi/hotspot, then test system audio, screen-off playback and reconnecting.
             Capturing another app requires Android 10+ and that app allowing playback capture.
