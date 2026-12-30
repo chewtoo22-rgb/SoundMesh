@@ -18,6 +18,8 @@ import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
@@ -39,6 +41,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.theme.ObsidianBorder
@@ -56,10 +60,13 @@ fun PairingDialog(
     port: Int,
     connectedCount: Int,
     maxSpeakers: Int,
+    pairingCode: String,
+    onRegenerateCode: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val clipboardManager = LocalClipboardManager.current
     var copied by remember { mutableStateOf(false) }
+    var confirmRegenerate by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -144,6 +151,83 @@ fun PairingDialog(
                     }
                 }
 
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Pairing code: every speaker must enter it. Packets without a valid
+                // HMAC under this code are ignored by both sides.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ObsidianCard)
+                        .border(1.dp, SonicEmerald.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                        .padding(12.dp)
+                ) {
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Key,
+                                contentDescription = null,
+                                tint = SonicEmerald,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "PAIRING CODE",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SonicEmerald,
+                                fontSize = 10.sp
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = pairingCode,
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary,
+                                modifier = Modifier.testTag("pairing_code_text")
+                            )
+                            IconButton(
+                                onClick = { confirmRegenerate = true },
+                                modifier = Modifier.testTag("regenerate_pairing_code_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "New pairing code",
+                                    tint = SonicAmber
+                                )
+                            }
+                        }
+                        if (confirmRegenerate) {
+                            Text(
+                                text = "A new code disconnects every speaker until they enter it.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SonicAmber,
+                                fontSize = 11.sp
+                            )
+                            Row {
+                                TextButton(onClick = { confirmRegenerate = false }) {
+                                    Text("Keep code", color = TextSecondary)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        confirmRegenerate = false
+                                        onRegenerateCode()
+                                    },
+                                    modifier = Modifier.testTag("confirm_regenerate_pairing_code_button")
+                                ) {
+                                    Text("New code", color = SonicAmber)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(14.dp))
 
                 // Instructions
@@ -177,7 +261,7 @@ fun PairingDialog(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "2. Open SoundMesh on other phones, select 'Speaker Mode', and they will auto-connect via mDNS multicast.",
+                        text = "2. Open SoundMesh on other phones, select 'Speaker Mode' and enter the pairing code above. Only paired phones can join or control the mesh.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )

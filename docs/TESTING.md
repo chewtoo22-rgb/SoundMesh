@@ -45,6 +45,23 @@ are still pending. Record phone model, Android version, network and audio route.
 - Use notification Stop on every phone. Audio and the persistent notification should end.
 - Reopen the app after Stop and check that Start SoundMesh establishes a fresh session.
 
+## Pairing and LAN security (1.2)
+
+- Fresh install on master and speaker. The speaker shows "Pair with a master" and
+  stays silent until a code is entered; Master > Pair Satellite Speakers shows a code.
+- Enter the code on the speaker (try lower case and without dashes). It should connect
+  and play. Note any change in sync/echo versus 1.1 at the same latency mode.
+- Enter a wrong code: the speaker should say the pairing code does not match and
+  never play. Fix the code and confirm it connects without restarting.
+- With a paired mesh playing, tap New code on the master and confirm: all speakers drop.
+  Re-enter the new code on each and confirm they come back.
+- Run a 1.1 build as master next to a 1.2 speaker: the speaker should report an older
+  SoundMesh. Run a 1.1 speaker with a 1.2 master: the 1.1 speaker should never play.
+- Two 1.2 masters with different codes on one Wi-Fi: each speaker plays only from its own.
+- Reboot master and speaker; both should keep their codes and reconnect on their own.
+- Optional: set a speaker's clock 15+ minutes off with automatic time off; it should
+  report the clock problem instead of playing. Restore automatic time afterwards.
+
 ### Results to send back
 
 Phone models/Android versions; audio source; Wi-Fi or hotspot; speaker count;

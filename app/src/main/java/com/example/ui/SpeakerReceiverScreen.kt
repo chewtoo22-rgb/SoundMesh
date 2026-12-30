@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.BatteryStd
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -68,6 +69,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.MeshState
@@ -92,9 +94,12 @@ fun SpeakerReceiverScreen(
     onLatencyTrimChange: (Int) -> Unit,
     onConnectToMasterIp: (String) -> Unit,
     onSwitchToMasterMode: () -> Unit,
+    onPairingCodeEntered: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var customIpInput by remember { mutableStateOf(state.connectedMasterIp ?: "") }
+    var pairingCodeInput by remember { mutableStateOf("") }
+    var isEditingPairingCode by remember { mutableStateOf(false) }
     var isManualConnectOpen by remember { mutableStateOf(false) }
 
     val infiniteTransition = rememberInfiniteTransition(label = "speaker_cone")
@@ -166,6 +171,95 @@ fun SpeakerReceiverScreen(
                         modifier = Modifier.testTag("switch_to_master_button")
                     ) {
                         Text("Make Master", fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+
+        // Pairing: without the master's code this speaker ignores the mesh entirely.
+        item {
+            val paired = state.speakerPairingCode != null
+            Card(
+                modifier = Modifier.fillMaxWidth().testTag("speaker_pairing_card"),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = ObsidianCard)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Key,
+                            contentDescription = null,
+                            tint = if (paired) SonicEmerald else SonicAmber,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (paired) "Paired with master" else "Pair with a master",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (paired && !isEditingPairingCode) {
+                            Text(
+                                text = "Change",
+                                color = SonicCyan,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier
+                                    .clickable { isEditingPairingCode = true }
+                                    .padding(4.dp)
+                                    .testTag("change_pairing_code_button")
+                            )
+                        }
+                    }
+                    if (paired && !isEditingPairingCode) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Code ${state.speakerPairingCode}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = TextSecondary
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "On the master phone, open Pair Satellite Speakers and type the 12-character code here.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = pairingCodeInput,
+                                onValueChange = { pairingCodeInput = it.take(16) },
+                                label = { Text("Pairing code (XXXX-XXXX-XXXX)") },
+                                singleLine = true,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = SonicCyan,
+                                    unfocusedBorderColor = ObsidianBorder,
+                                    focusedTextColor = TextPrimary,
+                                    unfocusedTextColor = TextPrimary
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("pairing_code_input_field")
+                            )
+                            Button(
+                                onClick = {
+                                    onPairingCodeEntered(pairingCodeInput)
+                                    pairingCodeInput = ""
+                                    isEditingPairingCode = false
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = SonicCyan),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.testTag("save_pairing_code_button")
+                            ) {
+                                Text("Pair", color = ObsidianCardElevated)
+                            }
+                        }
                     }
                 }
             }

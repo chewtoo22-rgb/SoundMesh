@@ -175,6 +175,10 @@ data class MeshState(
     val localLatencyTrimMs: Int = 0,
     val isConnectedToMaster: Boolean = false,
     val connectedMasterIp: String? = null,
+    /** Master: the pairing code speakers must enter (display form, e.g. K7QF-2MXD-9RTA). */
+    val pairingCode: String = "",
+    /** Speaker: the code this phone joined with, or null if it has not been paired. */
+    val speakerPairingCode: String? = null,
     val hostIpAddress: String = "127.0.0.1",
     val isHotspotActive: Boolean = false,
     val isSystemCaptureActive: Boolean = false,

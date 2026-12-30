@@ -183,7 +183,8 @@ class MainActivity : ComponentActivity() {
                                 onPingSpeaker = { id -> viewModel.pingSpeaker(id) },
                                 onRemoveSpeaker = { id -> viewModel.removeSpeaker(id) },
                                 onAddDemoSpeaker = { viewModel.addDemoSpeaker() },
-                                onSwitchToSpeakerMode = { viewModel.selectRole(DeviceRole.SPEAKER) }
+                                onSwitchToSpeakerMode = { viewModel.selectRole(DeviceRole.SPEAKER) },
+                                onRegeneratePairingCode = { viewModel.regeneratePairingCode() }
                             )
                         } else {
                             SpeakerReceiverScreen(
@@ -192,6 +193,7 @@ class MainActivity : ComponentActivity() {
                                 onLocalChannelChange = { viewModel.setLocalSpeakerChannel(it) },
                                 onLatencyTrimChange = { viewModel.setLocalLatencyTrim(it) },
                                 onConnectToMasterIp = { viewModel.connectToMasterIp(it) },
+                                onPairingCodeEntered = { viewModel.setSpeakerPairingCode(it) },
                                 onSwitchToMasterMode = { viewModel.selectRole(DeviceRole.MASTER) }
                             )
                         }

@@ -2,6 +2,14 @@
 
 All notable changes to SoundMesh are documented here.
 
+## Unreleased
+
+### Security (protocol v2 — every phone needs this build)
+- LAN pairing: the master shows a 12-character pairing code; speakers enter it once. Codes are stored app-private and excluded from backups.
+- Every packet (audio, sync, control, telemetry, announces) carries an HMAC-SHA256 tag and a replay counter; speakers no longer accept the first sender on the network as master.
+- Unauthenticated, tampered, replayed and SoundMesh 1.1 packets are dropped, with an on-screen reason (old version, wrong code, not paired, clock off).
+- Protocol version moved into the header flags byte (`0x21` for v2). Unit tests cover signing, tampering, truncation, wrong key, replay window and PBKDF2 vectors.
+
 ## 1.1.0 — unreleased
 
 First tested on 2026-10-04 as the 1.1-test build.
