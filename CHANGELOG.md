@@ -2,7 +2,14 @@
 
 All notable changes to SoundMesh are documented here.
 
-## 1.1.0 — unreleased
+## Unreleased
+
+- CI: APK file name, release name and release notes now come from `versionName` in `app/build.gradle.kts` instead of a hard-coded version.
+- CI: workflow token is read-only by default; only a separate release job (never run for pull requests) can write, and it does not re-publish a build tag that already exists.
+
+## 1.1.0 — 2026-12-29
+
+Published as GitHub release `apk-37` (debug-signed).
 
 First tested on 2026-10-04 as the 1.1-test build.
 
