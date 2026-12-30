@@ -15,6 +15,7 @@ import java.nio.ByteOrder
  * timestampNanos[8]   // PTS / event time
  * payloadLen[2]
  * payload[payloadLen]
+ * senderId[8]        // protocol v2: random per-install sender identity (see MeshAuth)
  * authSeq[8]          // protocol v2: per-sender replay counter (see MeshAuth)
  * mac[32]             // protocol v2: HMAC-SHA256 over every byte before it
  * ```
@@ -62,9 +63,10 @@ object MeshProtocol {
      */
     const val PROTOCOL_VERSION = 2
     const val FLAG_AUTHENTICATED: Int = 0x01
+    const val AUTH_SENDER_ID_SIZE = 8
     const val AUTH_SEQ_SIZE = 8
     const val MAC_SIZE = 32
-    const val AUTH_TRAILER_SIZE = AUTH_SEQ_SIZE + MAC_SIZE
+    const val AUTH_TRAILER_SIZE = AUTH_SENDER_ID_SIZE + AUTH_SEQ_SIZE + MAC_SIZE
 
     const val MAX_PACKET_SIZE = HEADER_SIZE + AUDIO_PAYLOAD_SIZE + AUTH_TRAILER_SIZE + 64
     const val MAX_PAYLOAD_LENGTH = 32_000 // soft cap for text control packets

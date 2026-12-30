@@ -59,6 +59,11 @@ are still pending. Record phone model, Android version, network and audio route.
   SoundMesh. Run a 1.1 speaker with a 1.2 master: the 1.1 speaker should never play.
 - Two 1.2 masters with different codes on one Wi-Fi: each speaker plays only from its own.
 - Reboot master and speaker; both should keep their codes and reconnect on their own.
+- Play for 10+ minutes with both phones' screens off and listen for periodic dropouts
+  about every 1.5 s (when the master sends pings). There should be none; if there are,
+  note the Wi-Fi router model, because multicast audio and unicast control are reordered.
+- Kill and reopen the app on the master while a speaker plays: the speaker should come
+  back without re-entering the code or restarting.
 - Optional: set a speaker's clock 15+ minutes off with automatic time off; it should
   report the clock problem instead of playing. Restore automatic time afterwards.
 

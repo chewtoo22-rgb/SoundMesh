@@ -37,17 +37,33 @@ class PairingStore(context: Context) {
         return code
     }
 
+    /**
+     * This install's sender id, created once. Receivers lock onto it, so it stays the
+     * same across app restarts: a restarted master is accepted again at once.
+     */
+    @Synchronized fun senderId(): Long {
+        if (prefs.contains(KEY_SENDER_ID)) return prefs.getLong(KEY_SENDER_ID, 0L)
+        val id = MeshAuth.newSenderId()
+        prefs.edit().putLong(KEY_SENDER_ID, id).apply()
+        return id
+    }
+
     @Synchronized fun authFor(code: String): MeshAuth {
         val key = if (code == cachedCode) cachedKey!! else PairingCode.deriveKey(code).also {
             cachedCode = code
             cachedKey = it
         }
-        return MeshAuth(key)
+        // One sender id and one counter for every MeshAuth in the process, so two
+        // instances (old and new code, or both roles) can never emit the same counter.
+        return MeshAuth(key, senderId(), sharedCounter)
     }
 
     companion object {
         const val PREFS_NAME = "soundmesh_pairing"
         private const val KEY_MASTER = "master_code"
         private const val KEY_SPEAKER = "speaker_code"
+        private const val KEY_SENDER_ID = "sender_id"
+
+        private val sharedCounter = AuthCounter()
     }
 }

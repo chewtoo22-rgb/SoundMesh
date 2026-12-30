@@ -16,7 +16,9 @@ import org.junit.Test
 class MeshAuthTest {
     private val now = 1_767_000_000_000_000L // fixed wall clock, microseconds
     private val key = PairingCode.deriveKey("K7QF2MXD9RTA")
-    private fun auth(k: ByteArray = key, start: Long = now) = MeshAuth(k, AuthCounter { start })
+    private val senderA = 0x1111_2222_3333_4444L
+    private fun auth(k: ByteArray = key, start: Long = now, sender: Long = senderA) =
+        MeshAuth(k, sender, AuthCounter { start })
     private fun guard() = ReplayGuard(clockMicros = { now })
 
     private fun ok(result: OpenResult): OpenResult.Ok {
@@ -83,6 +85,7 @@ class MeshAuthTest {
         val opened = ok(auth().open(sealed))
         assertEquals(MeshProtocol.TYPE_CONFIG_UPDATE, opened.header.type)
         assertEquals(now, opened.authSeq)
+        assertEquals(senderA, opened.senderId)
         val payload = String(sealed, opened.payloadOffset, opened.header.payloadLength, Charsets.UTF_8)
         assertEquals("BALANCED|SURROUND_5_1", payload)
     }
@@ -117,7 +120,7 @@ class MeshAuthTest {
 
     @Test fun counterIncreasesPerPacketAndFollowsWallClock() {
         var clock = now
-        val a = MeshAuth(key, AuthCounter { clock })
+        val a = MeshAuth(key, senderA, AuthCounter { clock })
         val p = MeshProtocol.createIdentifyChirpPacket()
         val s1 = ok(a.open(a.seal(p))).authSeq
         val s2 = ok(a.open(a.seal(p))).authSeq
@@ -206,54 +209,77 @@ class MeshAuthTest {
 
     // --- Replay -------------------------------------------------------------------
 
+    private val m = 7L
+
     @Test fun replayedPacketIsRejected() {
         val g = guard()
         val sealed = auth().seal(MeshProtocol.createConfigPacket("BALANCED", "ALL_STEREO"))
-        val seq = ok(auth().open(sealed)).authSeq
-        assertNull(g.check("10.0.0.2", seq))
-        assertEquals(AuthFailure.REPLAY, g.check("10.0.0.2", seq))
+        val opened = ok(auth().open(sealed))
+        assertNull(g.check(opened.senderId, opened.authSeq))
+        assertEquals(AuthFailure.REPLAY, g.check(opened.senderId, opened.authSeq))
     }
 
-    @Test fun windowAllowsReorderingButNotDuplicatesOrOldCounters() {
+    @Test fun reorderingAcrossMillisecondsIsAcceptedButNotDuplicates() {
+        // Real counters are wall-clock microseconds, so packets sealed a few ms apart differ
+        // by thousands. Unicast control overtaking multicast audio must not drop the audio.
         val g = guard()
-        assertNull(g.check("m", now + 100))
-        assertNull(g.check("m", now + 98)) // late but inside the window
-        assertNull(g.check("m", now + 99))
-        assertEquals(AuthFailure.REPLAY, g.check("m", now + 98))
-        assertNull(g.check("m", now + 101))
-        assertNull(g.check("m", now + 101 - 63)) // oldest slot still in the window
-        assertEquals(AuthFailure.REPLAY, g.check("m", now + 101 - 64)) // just outside
-        assertNull(g.check("m", now + 1_000)) // big jump clears the bitmap
-        assertEquals(AuthFailure.REPLAY, g.check("m", now + 101))
-        assertEquals(AuthFailure.REPLAY, g.check("m", now + 1_000))
+        assertNull(g.check(m, now + 250_000)) // a ping sealed 250 ms later arrives first
+        assertNull(g.check(m, now + 11_000)) // audio sealed earlier, held for DTIM
+        assertNull(g.check(m, now + 22_000))
+        assertEquals(AuthFailure.REPLAY, g.check(m, now + 11_000))
+        assertEquals(AuthFailure.REPLAY, g.check(m, now + 250_000))
+        assertNull(g.check(m, now + 250_001))
+    }
+
+    @Test fun packetsOlderThanTheReorderWindowAreRejected() {
+        val g = ReplayGuard(reorderWindowMicros = 2_000_000L, clockMicros = { now })
+        assertNull(g.check(m, now))
+        assertNull(g.check(m, now + 3_000_000)) // jump ahead 3 s
+        assertEquals(AuthFailure.REPLAY, g.check(m, now + 1_000_000 - 1)) // 2 s + 1 us behind
+        assertNull(g.check(m, now + 1_000_000)) // exactly 2 s behind
+        assertEquals(AuthFailure.REPLAY, g.check(m, now)) // first counter, now outside
+    }
+
+    @Test fun evictedHistoryRaisesTheFloorSoNothingIsAcceptedTwice() {
+        val g = ReplayGuard(historySize = 4, clockMicros = { now })
+        val accepted = listOf(now + 50, now + 10, now + 40, now + 20, now + 30, now + 60)
+        accepted.forEach { assertNull(g.check(m, it)) }
+        // History holds only the last 4; the evicted 50 and 10 are at or below the floor.
+        accepted.forEach { assertEquals("counter $it", AuthFailure.REPLAY, g.check(m, it)) }
+        // The floor is now 50: a never-seen counter below it is refused, one above it is fine.
+        assertEquals(AuthFailure.REPLAY, g.check(m, now + 45))
+        assertNull(g.check(m, now + 55))
     }
 
     @Test fun sendersHaveIndependentWindows() {
         val g = guard()
-        assertNull(g.check("10.0.0.2", now))
-        assertNull(g.check("10.0.0.3", now))
-        assertEquals(AuthFailure.REPLAY, g.check("10.0.0.2", now))
+        assertNull(g.check(1L, now))
+        assertNull(g.check(2L, now))
+        assertEquals(AuthFailure.REPLAY, g.check(1L, now))
     }
 
     @Test fun staleFirstContactIsRejected() {
         val g = guard()
         val tenMinutes = 10L * 60 * 1_000_000
-        assertEquals(AuthFailure.STALE, g.check("a", now - tenMinutes - 1))
-        assertEquals(AuthFailure.STALE, g.check("a", now + tenMinutes + 1))
-        assertEquals(AuthFailure.STALE, g.check("a", 0L))
-        assertNull(g.check("a", now - tenMinutes))
+        assertEquals(AuthFailure.STALE, g.check(m, now - tenMinutes - 1))
+        assertEquals(AuthFailure.STALE, g.check(m, now + tenMinutes + 1))
+        assertEquals(AuthFailure.STALE, g.check(m, 0L))
+        assertEquals(AuthFailure.STALE, g.check(m, Long.MIN_VALUE))
+        assertEquals(AuthFailure.STALE, g.check(m, Long.MAX_VALUE))
+        assertNull(g.check(m, now - tenMinutes))
         // Once a window exists, freshness is enforced by the window, not the wall clock.
-        assertNull(g.check("a", now - tenMinutes + 1))
+        assertNull(g.check(m, now - tenMinutes + 1))
+        assertEquals(AuthFailure.REPLAY, g.check(m, Long.MIN_VALUE))
     }
 
     @Test fun senderTableIsBoundedAndEvictsLeastRecent() {
         val g = ReplayGuard(maxSenders = 2, clockMicros = { now })
-        assertNull(g.check("a", now))
-        assertNull(g.check("b", now))
-        assertNull(g.check("a", now + 1)) // a is now most recent
-        assertNull(g.check("c", now)) // evicts b
-        assertEquals(AuthFailure.REPLAY, g.check("a", now + 1))
-        assertNull(g.check("b", now)) // b's history was evicted; first contact again
+        assertNull(g.check(1L, now))
+        assertNull(g.check(2L, now))
+        assertNull(g.check(1L, now + 1)) // 1 is now most recent
+        assertNull(g.check(3L, now)) // evicts 2
+        assertEquals(AuthFailure.REPLAY, g.check(1L, now + 1))
+        assertNull(g.check(2L, now)) // 2's history was evicted; first contact again
     }
 
     @Test fun endToEndReplayOfCapturedTrafficIsDropped() {
@@ -261,8 +287,34 @@ class MeshAuthTest {
         val receiverAuth = auth()
         val g = guard()
         val captured = (1..5).map { sender.seal(MeshProtocol.createAudioPacket(it.toLong(), 0L, ByteArray(16), 0, 16)) }
-        captured.forEach { p -> assertNull(g.check("m", ok(receiverAuth.open(p)).authSeq)) }
-        captured.forEach { p -> assertEquals(AuthFailure.REPLAY, g.check("m", ok(receiverAuth.open(p)).authSeq)) }
+        captured.forEach { p -> ok(receiverAuth.open(p)).let { assertNull(g.check(it.senderId, it.authSeq)) } }
+        captured.forEach { p ->
+            ok(receiverAuth.open(p)).let { assertEquals(AuthFailure.REPLAY, g.check(it.senderId, it.authSeq)) }
+        }
+    }
+
+    @Test fun senderIdIsAuthenticatedSoAReplayCannotPoseAsANewSender() {
+        // An unpaired device that re-sends a captured packet from its own IP used to get
+        // a fresh replay window (keyed by IP). The sender id is under the MAC, so changing
+        // it to dodge the replay window breaks the MAC instead.
+        val sealed = auth().seal(MeshProtocol.createIdentifyChirpPacket())
+        val idOffset = sealed.size - MeshProtocol.AUTH_TRAILER_SIZE
+        val forged = sealed.copyOf().also { ByteBuffer.wrap(it).putLong(idOffset, 0x5555L) }
+        assertEquals(AuthFailure.BAD_MAC, reason(auth().open(forged)))
+        assertEquals(senderA, MeshAuth.claimedSenderId(sealed, 0, sealed.size))
+        assertEquals(0x5555L, MeshAuth.claimedSenderId(forged, 0, forged.size))
+        assertNull(MeshAuth.claimedSenderId(sealed, 0, sealed.size - 1))
+        assertNull(MeshAuth.claimedSenderId(sealed, 4, sealed.size))
+        assertNull(MeshAuth.claimedSenderId(MeshProtocol.createIdentifyChirpPacket(), 0, 22))
+    }
+
+    @Test fun sharedCounterNeverRepeatsAcrossInstances() {
+        val counter = AuthCounter { now }
+        val a = MeshAuth(key, senderA, counter)
+        val b = MeshAuth(PairingCode.deriveKey("ZZZZZZZZZZZZ"), senderA, counter)
+        val p = MeshProtocol.createIdentifyChirpPacket()
+        val seqs = listOf(ok(a.open(a.seal(p))).authSeq, ok(b.open(b.seal(p))).authSeq, ok(a.open(a.seal(p))).authSeq)
+        assertEquals(seqs.size, seqs.toSet().size)
     }
 
     @Test fun distinctKeysProduceDistinctMacs() {

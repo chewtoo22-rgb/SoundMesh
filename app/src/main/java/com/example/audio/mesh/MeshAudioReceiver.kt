@@ -86,6 +86,7 @@ class MeshAudioReceiver(
             field = value
             replayGuard.clear()
             // A master learned under the old key is forgotten; a pinned IP is kept.
+            masterSenderId = null
             if (masterLearnedFromPacket) masterIpAddress = null
             resetTimeline()
             masterConnected = false
@@ -100,9 +101,19 @@ class MeshAudioReceiver(
     var localLatencyTrimMs: Int = 0
     /** True when [masterIpAddress] was learned from the first authenticated packet, not pinned. */
     @Volatile private var masterLearnedFromPacket = false
+
+    /**
+     * The authenticated sender id of the master this speaker locked onto. The lock is on
+     * this id, not on an IP address: an unpaired device that re-sends captured master
+     * packets from its own address must not be able to become this speaker's master.
+     */
+    @Volatile private var masterSenderId: Long? = null
+
+    /** A pinned master IP (set by the user) filters other senders; a learned one does not. */
     var masterIpAddress: String? = null
         set(value) {
             masterLearnedFromPacket = false
+            masterSenderId = null
             if (field != value) {
                 field = value
                 resetTimeline()
@@ -305,8 +316,16 @@ class MeshAudioReceiver(
         val length = packet.length
         if (length < MeshProtocol.HEADER_SIZE) return
         val senderIp = packet.address?.hostAddress ?: return
-        // A pinned or already accepted master filters everyone else before any crypto.
-        if (masterIpAddress != null && masterIpAddress != senderIp) return
+        // A pinned master IP filters everyone else before any crypto.
+        val pinnedIp = masterIpAddress.takeUnless { masterLearnedFromPacket }
+        if (pinnedIp != null && pinnedIp != senderIp) return
+        // Once locked, cheaply drop packets that claim another sender before spending a MAC.
+        // The claim is unauthenticated; the authoritative check is after open().
+        val lockedSender = masterSenderId
+        if (lockedSender != null) {
+            val claimed = MeshAuth.claimedSenderId(packet.data, packet.offset, length)
+            if (claimed != null && claimed != lockedSender) return
+        }
 
         val meshAuth = auth ?: run {
             if (MeshProtocol.isValidMagic(packet.data, packet.offset)) reportAuthRejected(senderIp, AuthFailure.NOT_PAIRED)
@@ -324,7 +343,8 @@ class MeshAudioReceiver(
         // Only master-to-speaker messages; another paired speaker's announce or pong
         // must not make this phone lock onto it.
         if (type !in MASTER_MESSAGE_TYPES) return
-        replayGuard.check(senderIp, opened.authSeq)?.let {
+        if (lockedSender != null && opened.senderId != lockedSender) return
+        replayGuard.check(opened.senderId, opened.authSeq)?.let {
             reportAuthRejected(senderIp, it)
             return
         }
@@ -335,9 +355,10 @@ class MeshAudioReceiver(
         val byteBuf = ByteBuffer.wrap(packet.data, opened.payloadOffset, payloadLen).order(ByteOrder.BIG_ENDIAN)
 
         if (masterIpAddress == null) {
-            masterIpAddress = senderIp
+            masterIpAddress = senderIp // the setter resets the timeline and clears any lock
             masterLearnedFromPacket = true
         }
+        if (masterSenderId == null) masterSenderId = opened.senderId
         lastMasterPacketNanos = System.nanoTime()
         if (!masterConnected) {
             masterConnected = true

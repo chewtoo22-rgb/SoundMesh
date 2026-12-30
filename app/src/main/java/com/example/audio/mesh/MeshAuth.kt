@@ -120,6 +120,8 @@ sealed class OpenResult {
         val header: MeshProtocol.Header,
         /** Absolute index of the payload in the buffer passed to [MeshAuth.open]. */
         val payloadOffset: Int,
+        /** Authenticated sender identity. Key replay state and master locks on this, never on the IP. */
+        val senderId: Long,
         val authSeq: Long
     ) : OpenResult()
 
@@ -145,8 +147,18 @@ class AuthCounter(private val clockMicros: () -> Long = { System.currentTimeMill
 /**
  * Seals outgoing packets and opens incoming ones with a mesh key. Thread safe.
  * The key is held privately and never printed (see [toString]).
+ *
+ * [senderId] identifies this device inside the MAC. Receivers key replay windows and
+ * master locks on it, because a UDP source address can be spoofed or changed by anyone
+ * on the LAN: keyed by IP, a captured packet re-sent from another address would look
+ * like fresh first contact. Every [MeshAuth] a device uses should share one
+ * [senderId] and one [counter] (see PairingStore), so its counters never repeat.
  */
-class MeshAuth(key: ByteArray, private val counter: AuthCounter = AuthCounter()) {
+class MeshAuth(
+    key: ByteArray,
+    val senderId: Long = newSenderId(),
+    private val counter: AuthCounter = AuthCounter()
+) {
     private val keySpec: SecretKeySpec
 
     init {
@@ -172,11 +184,14 @@ class MeshAuth(key: ByteArray, private val counter: AuthCounter = AuthCounter())
         val reservedBits = packet[MeshProtocol.FLAGS_OFFSET].toInt() and 0x0E
         out[MeshProtocol.FLAGS_OFFSET] =
             ((MeshProtocol.PROTOCOL_VERSION shl 4) or reservedBits or MeshProtocol.FLAG_AUTHENTICATED).toByte()
-        ByteBuffer.wrap(out).order(ByteOrder.BIG_ENDIAN).putLong(bodySize, counter.next())
+        ByteBuffer.wrap(out).order(ByteOrder.BIG_ENDIAN)
+            .putLong(bodySize, senderId)
+            .putLong(bodySize + MeshProtocol.AUTH_SENDER_ID_SIZE, counter.next())
 
+        val macStart = bodySize + MeshProtocol.AUTH_SENDER_ID_SIZE + MeshProtocol.AUTH_SEQ_SIZE
         val m = mac.get()!!
-        m.update(out, 0, bodySize + MeshProtocol.AUTH_SEQ_SIZE)
-        m.doFinal(out, bodySize + MeshProtocol.AUTH_SEQ_SIZE)
+        m.update(out, 0, macStart)
+        m.doFinal(out, macStart)
         return out
     }
 
@@ -210,11 +225,11 @@ class MeshAuth(key: ByteArray, private val counter: AuthCounter = AuthCounter())
         val bodySize = MeshProtocol.HEADER_SIZE + payloadLength
         if (length != bodySize + MeshProtocol.AUTH_TRAILER_SIZE) return OpenResult.Rejected(AuthFailure.MALFORMED)
 
-        val macStart = offset + bodySize + MeshProtocol.AUTH_SEQ_SIZE
+        val macInputLength = bodySize + MeshProtocol.AUTH_SENDER_ID_SIZE + MeshProtocol.AUTH_SEQ_SIZE
         val m = mac.get()!!
-        m.update(data, offset, bodySize + MeshProtocol.AUTH_SEQ_SIZE)
+        m.update(data, offset, macInputLength)
         val expected = m.doFinal()
-        if (!constantTimeEquals(expected, 0, data, macStart, MeshProtocol.MAC_SIZE)) {
+        if (!constantTimeEquals(expected, 0, data, offset + macInputLength, MeshProtocol.MAC_SIZE)) {
             return OpenResult.Rejected(AuthFailure.BAD_MAC)
         }
 
@@ -225,32 +240,101 @@ class MeshAuth(key: ByteArray, private val counter: AuthCounter = AuthCounter())
             timestampNanos = buf.getLong(offset + 12),
             payloadLength = payloadLength
         )
-        return OpenResult.Ok(header, offset + MeshProtocol.HEADER_SIZE, buf.getLong(offset + bodySize))
+        return OpenResult.Ok(
+            header = header,
+            payloadOffset = offset + MeshProtocol.HEADER_SIZE,
+            senderId = buf.getLong(offset + bodySize),
+            authSeq = buf.getLong(offset + bodySize + MeshProtocol.AUTH_SENDER_ID_SIZE)
+        )
     }
 
     override fun toString(): String = "MeshAuth(key=<redacted>)"
+
+    companion object {
+        /** A random 64-bit sender identity. */
+        fun newSenderId(random: SecureRandom = SecureRandom()): Long = random.nextLong()
+
+        /**
+         * The sender id a packet *claims*, read without verifying it, or null when the
+         * layout is not a v2 packet. Only for cheaply dropping traffic that names a
+         * different sender before spending a MAC on it; never trust it otherwise.
+         */
+        fun claimedSenderId(data: ByteArray, offset: Int, length: Int): Long? {
+            if (offset < 0 || length < 0 || offset > data.size - length) return null
+            if (length < MeshProtocol.HEADER_SIZE + MeshProtocol.AUTH_TRAILER_SIZE) return null
+            val buf = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN)
+            val bodySize = MeshProtocol.HEADER_SIZE + (buf.getShort(offset + 20).toInt() and 0xFFFF)
+            if (length != bodySize + MeshProtocol.AUTH_TRAILER_SIZE) return null
+            return buf.getLong(offset + bodySize)
+        }
+    }
 }
 
 /**
- * Sliding-window replay filter (64 counters per sender, as in IPsec/DTLS), keyed by
- * sender address. Out-of-order delivery inside the window is fine; duplicates and
- * anything older than the window are rejected. The first packet from a sender must
- * carry a counter within [maxFirstContactSkewMicros] of local wall-clock time, which
- * bounds replay of recordings to a receiver that has just started.
+ * Replay filter keyed by the authenticated sender id (never by IP address).
+ *
+ * The counters a sender emits follow wall-clock microseconds, so consecutive packets
+ * are usually thousands of units apart, and one sender's traffic arrives on two paths
+ * that reorder freely: multicast (audio, beacons, stats, which Wi-Fi access points may
+ * hold until the next DTIM beacon) and unicast (pings, clock sync, tuning). A classic
+ * 64-counter bitmap would therefore drop almost every packet that arrives after a later
+ * one. Instead a packet is accepted when it is
+ *  - no more than [reorderWindowMicros] older than the highest counter accepted, and
+ *  - not equal to any counter accepted before.
+ * The last [historySize] accepted counters are kept exactly; when one is evicted the
+ * floor rises to it, so a counter that was accepted and then forgotten is always at or
+ * below the floor and can never be accepted twice.
+ *
+ * The first packet from a sender must carry a counter within [maxFirstContactSkewMicros]
+ * of local wall-clock time, which bounds replay of recordings to a receiver that has just
+ * started. Only packets that passed the MAC reach this class, so the sender table can
+ * only hold real paired devices; [maxSenders] bounds it anyway.
  */
 class ReplayGuard(
     private val maxSenders: Int = 32,
     private val maxFirstContactSkewMicros: Long = 10L * 60L * 1_000_000L,
+    private val reorderWindowMicros: Long = 2_000_000L,
+    private val historySize: Int = 512,
     private val clockMicros: () -> Long = { System.currentTimeMillis() * 1_000L }
 ) {
-    private class Window(var highest: Long, var bitmap: Long)
+    init {
+        require(maxSenders > 0 && historySize > 0 && reorderWindowMicros >= 0 && maxFirstContactSkewMicros >= 0)
+    }
+
+    private inner class Window(first: Long) {
+        var highest = first
+        /** Every counter at or below this is rejected. */
+        var floor = first - reorderWindowMicros - 1
+        val history = LongArray(historySize)
+        var size = 0
+        var next = 0
+
+        fun seen(counter: Long): Boolean {
+            for (i in 0 until size) if (history[i] == counter) return true
+            return false
+        }
+
+        fun record(counter: Long) {
+            if (size == historySize) {
+                floor = maxOf(floor, history[next])
+            } else {
+                size++
+            }
+            history[next] = counter
+            next = (next + 1) % historySize
+            if (counter > highest) {
+                highest = counter
+                floor = maxOf(floor, highest - reorderWindowMicros - 1)
+            }
+        }
+    }
 
     // Access-ordered so the least recently heard sender is evicted first.
-    private val windows = LinkedHashMap<String, Window>(16, 0.75f, true)
+    private val windows = LinkedHashMap<Long, Window>(16, 0.75f, true)
 
     /** Returns null when accepted (and records the counter), or the failure reason. */
-    @Synchronized fun check(sender: String, authSeq: Long): AuthFailure? {
-        val w = windows[sender]
+    @Synchronized fun check(senderId: Long, authSeq: Long): AuthFailure? {
+        val w = windows[senderId]
         if (w == null) {
             val now = clockMicros()
             if (authSeq < now - maxFirstContactSkewMicros || authSeq > now + maxFirstContactSkewMicros) {
@@ -261,26 +345,13 @@ class ReplayGuard(
                 it.next()
                 it.remove()
             }
-            windows[sender] = Window(authSeq, 1L)
+            windows[senderId] = Window(authSeq).also { it.record(authSeq) }
             return null
         }
-        if (authSeq > w.highest) {
-            val shift = authSeq - w.highest
-            w.bitmap = if (shift >= WINDOW) 1L else (w.bitmap shl shift.toInt()) or 1L
-            w.highest = authSeq
-            return null
-        }
-        val behind = w.highest - authSeq
-        if (behind >= WINDOW) return AuthFailure.REPLAY
-        val bit = 1L shl behind.toInt()
-        if (w.bitmap and bit != 0L) return AuthFailure.REPLAY
-        w.bitmap = w.bitmap or bit
+        if (authSeq <= w.floor || w.seen(authSeq)) return AuthFailure.REPLAY
+        w.record(authSeq)
         return null
     }
 
     @Synchronized fun clear() = windows.clear()
-
-    companion object {
-        const val WINDOW = 64L
-    }
 }

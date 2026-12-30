@@ -18,10 +18,11 @@ Transport: **UDP** on the local LAN (multicast group `239.255.42.99` plus unicas
 | 12 | 8 | Timestamp (nanos, presentation or event time) |
 | 20 | 2 | Payload length N (unsigned, max 32000) |
 | 22 | N | Payload |
-| 22+N | 8 | `authSeq`: per-sender replay counter |
-| 30+N | 32 | HMAC-SHA256 over bytes `0 .. 30+N` (header, payload and authSeq) |
+| 22+N | 8 | `senderId`: random 64-bit id of the sending install |
+| 30+N | 8 | `authSeq`: per-sender replay counter |
+| 38+N | 32 | HMAC-SHA256 over bytes `0 .. 38+N` (header, payload, senderId and authSeq) |
 
-A packet is valid only if its length is exactly `22 + N + 40`. The first 22 bytes are
+A packet is valid only if its length is exactly `22 + N + 48`. The first 22 bytes are
 the 1.0/1.1 header, so `MeshProtocol.parseHeader` still reads them.
 
 Helpers: `MeshProtocol.create*` build the unsigned body, `MeshAuth.seal` sets the flags
@@ -48,16 +49,29 @@ All phones in a mesh share it. It is never logged or sent.
 clock sync, stream session, beacon, stats, config, auto-align, speaker tuning, chirp
 and speaker announce. There is no unauthenticated mode.
 
-**Receive order.** (1) a speaker with a pinned or already accepted master drops other
-senders; (2) length/magic/version/flags and exact-length checks; (3) HMAC compared in
-constant time; (4) message type must be one the role accepts (a speaker only takes
-master messages, the master only announce/pong); (5) replay check; (6) only then may
-the packet lock the speaker onto its master or change any state.
+**Sender identity.** Each install picks a random 64-bit `senderId` once (kept in
+`soundmesh_pairing`) and puts it in every packet, under the MAC. Receivers key replay
+state and the speaker's master lock on `senderId`, never on the source IP: a UDP source
+address is not authenticated, so a device without the code could otherwise re-send a
+captured packet from a new address and have it treated as first contact (taking over an
+unlocked speaker, or pointing the master's unicast traffic for a speaker at itself).
+
+**Receive order.** (1) a speaker with a pinned master IP drops other addresses, and a
+speaker locked onto a master drops packets that claim another `senderId` (both before
+any crypto); (2) length/magic/version/flags and exact-length checks; (3) HMAC compared
+in constant time; (4) message type must be one the role accepts (a speaker only takes
+master messages, the master only announce/pong), and a locked speaker re-checks the
+now-authenticated `senderId`; (5) replay check; (6) only then may the packet lock the
+speaker onto its master or change any state.
 
 **Replay protection.** `authSeq` is `max(previous + 1, wall-clock microseconds)` on the
-sender, so it rises with every packet and keeps rising across a restart. Receivers keep
-a 64-entry sliding window per sender address (as in IPsec/DTLS): reordering inside the
-window is accepted, duplicates and older counters are dropped. The first packet from a
+sender (one counter per process), so it rises with every packet and keeps rising across
+a restart. Consecutive packets are usually thousands of counter units apart, and one
+sender's multicast (audio, stats) and unicast (pings, clock sync, tuning) reorder freely
+on Wi-Fi, so receivers accept any counter that is at most 2 seconds (2,000,000 units)
+behind the highest one seen from that `senderId` and is not one already accepted. The
+last 512 accepted counters per sender are remembered exactly; anything older than those
+is below a floor and refused, so no counter is ever accepted twice. The first packet from a
 sender must be within 10 minutes of the receiver's wall clock, which limits replay of
 old recordings to a speaker that has just started. Duplicates are dropped silently,
 because the master gets each announce by both unicast and multicast.
@@ -72,7 +86,9 @@ unpaired speaker, newer protocol version, and a sender clock more than 10 minute
 read by anyone on the LAN. The key is shared, so any paired phone could act as a
 master. A master whose wall clock moved backwards across a restart is ignored by a
 running speaker until its clock passes the last counter seen (restart the speaker to
-reset). HMAC adds 40 bytes and one SHA-256 pass per packet (2110-byte audio frames).
+reset). A packet that was lost on its way can be injected by someone who captured it
+for up to 2 seconds, the same as a late delivery. HMAC adds 48 bytes and one SHA-256
+pass per packet (2118-byte audio frames).
 
 ## Message types
 

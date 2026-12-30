@@ -248,7 +248,9 @@ class MeshAudioBroadcaster(
                     val type = opened.header.type
                     // This socket also hears the master's own multicast; only speaker messages matter.
                     if (type != MeshProtocol.TYPE_ANNOUNCE_SPEAKER && type != MeshProtocol.TYPE_SYNC_PONG) continue
-                    val replay = replayGuard.check(senderIp, opened.authSeq)
+                    // Keyed by the authenticated sender id: a captured announce re-sent from
+                    // another address is still a duplicate and cannot move a speaker's IP.
+                    val replay = replayGuard.check(opened.senderId, opened.authSeq)
                     if (replay != null) {
                         reportAuthRejected(senderIp, replay)
                         continue
