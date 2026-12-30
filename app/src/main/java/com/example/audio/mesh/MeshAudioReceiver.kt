@@ -72,7 +72,8 @@ class MeshAudioReceiver(
     // condition from turning latency into an ever-growing audio delay.
     private val playoutQueue = PriorityBlockingQueue<ScheduledAudioChunk>(48)
 
-    private val replayGuard = ReplayGuard()
+    /** Join challenge, master lock and replay filter; see [MasterJoinGate]. */
+    private val joinGate = MasterJoinGate()
     private val lastAuthReportNanos = java.util.concurrent.ConcurrentHashMap<AuthFailure, Long>()
 
     /**
@@ -84,9 +85,9 @@ class MeshAudioReceiver(
         set(value) {
             val wasConnected = masterConnected
             field = value
-            replayGuard.clear()
-            // A master learned under the old key is forgotten; a pinned IP is kept.
-            masterSenderId = null
+            // A master learned under the old key is forgotten (new challenge, no lock,
+            // no replay state); a pinned IP is kept.
+            joinGate.reset()
             if (masterLearnedFromPacket) masterIpAddress = null
             resetTimeline()
             masterConnected = false
@@ -99,23 +100,23 @@ class MeshAudioReceiver(
     var currentChannel: SpeakerChannel = SpeakerChannel.STEREO_ALL
     var localVolume: Float = 0.90f
     var localLatencyTrimMs: Int = 0
-    /** True when [masterIpAddress] was learned from the first authenticated packet, not pinned. */
+    /** True when [masterIpAddress] was learned from the master that answered the join challenge, not pinned. */
     @Volatile private var masterLearnedFromPacket = false
 
-    /**
-     * The authenticated sender id of the master this speaker locked onto. The lock is on
-     * this id, not on an IP address: an unpaired device that re-sends captured master
-     * packets from its own address must not be able to become this speaker's master.
-     */
-    @Volatile private var masterSenderId: Long? = null
+    @Volatile private var masterIp: String? = null
 
-    /** A pinned master IP (set by the user) filters other senders; a learned one does not. */
-    var masterIpAddress: String? = null
+    /**
+     * A pinned master IP (set by the user) filters other senders; a learned one does not.
+     * Setting it makes the speaker join again (new challenge, no lock on a sender id), so
+     * the lock is always on an authenticated sender id, never on an address.
+     */
+    var masterIpAddress: String?
+        get() = masterIp
         set(value) {
             masterLearnedFromPacket = false
-            masterSenderId = null
-            if (field != value) {
-                field = value
+            joinGate.reset()
+            if (masterIp != value) {
+                masterIp = value
                 resetTimeline()
                 masterConnected = false
                 lastMasterPacketNanos = 0L
@@ -268,7 +269,8 @@ class MeshAudioReceiver(
                         volumePercent = (localVolume * 100).toInt(),
                         isMuted = false,
                         channel = currentChannel.name,
-                        deviceModel = telemetry.deviceModel
+                        deviceModel = telemetry.deviceModel,
+                        joinChallenge = joinGate.challenge
                     ))
 
                     masterIpAddress?.let { ipStr ->
@@ -321,7 +323,7 @@ class MeshAudioReceiver(
         if (pinnedIp != null && pinnedIp != senderIp) return
         // Once locked, cheaply drop packets that claim another sender before spending a MAC.
         // The claim is unauthenticated; the authoritative check is after open().
-        val lockedSender = masterSenderId
+        val lockedSender = joinGate.lockedSenderId
         if (lockedSender != null) {
             val claimed = MeshAuth.claimedSenderId(packet.data, packet.offset, length)
             if (claimed != null && claimed != lockedSender) return
@@ -343,10 +345,22 @@ class MeshAudioReceiver(
         // Only master-to-speaker messages; another paired speaker's announce or pong
         // must not make this phone lock onto it.
         if (type !in MASTER_MESSAGE_TYPES) return
-        if (lockedSender != null && opened.senderId != lockedSender) return
-        replayGuard.check(opened.senderId, opened.authSeq)?.let {
-            reportAuthRejected(senderIp, it)
-            return
+        // Until locked, only a ping echoing this speaker's current join challenge gets
+        // through, so recorded traffic cannot make a freshly started speaker act on it.
+        val admission = joinGate.admit(
+            type, opened.senderId, opened.authSeq, packet.data, opened.payloadOffset, header.payloadLength
+        )
+        when (admission) {
+            is MasterJoinGate.Admission.Dropped -> {
+                admission.reason?.let { reportAuthRejected(senderIp, it) }
+                return
+            }
+            is MasterJoinGate.Admission.Accepted -> if (admission.newlyLocked && masterIp == null) {
+                // Learned from the live, challenge-answering master; not a filter.
+                masterLearnedFromPacket = true
+                masterIp = senderIp
+                resetTimeline()
+            }
         }
 
         val seq = header.seq
@@ -354,11 +368,6 @@ class MeshAudioReceiver(
         val payloadLen = header.payloadLength
         val byteBuf = ByteBuffer.wrap(packet.data, opened.payloadOffset, payloadLen).order(ByteOrder.BIG_ENDIAN)
 
-        if (masterIpAddress == null) {
-            masterIpAddress = senderIp // the setter resets the timeline and clears any lock
-            masterLearnedFromPacket = true
-        }
-        if (masterSenderId == null) masterSenderId = opened.senderId
         lastMasterPacketNanos = System.nanoTime()
         if (!masterConnected) {
             masterConnected = true

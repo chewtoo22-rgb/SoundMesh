@@ -324,6 +324,102 @@ class MeshAuthTest {
         assertNotEquals(a.toList().takeLast(32), b.toList().takeLast(32))
     }
 
+    // --- Join challenge (speaker side) --------------------------------------------
+
+    private fun admit(gate: MasterJoinGate, receiver: MeshAuth, sealed: ByteArray): MasterJoinGate.Admission {
+        val o = ok(receiver.open(sealed))
+        return gate.admit(o.header.type, o.senderId, o.authSeq, sealed, o.payloadOffset, o.header.payloadLength)
+    }
+
+    private val silentDrop = MasterJoinGate.Admission.Dropped(null)
+
+    @Test fun challengeIsSixteenLowerCaseHexDigitsAndRidesInAnnounces() {
+        val gate = MasterJoinGate(ReplayGuard(clockMicros = { now }))
+        assertTrue(MeshProtocol.isJoinChallenge(gate.challenge))
+        assertTrue(MeshProtocol.isJoinChallenge("0123456789abcdef"))
+        assertFalse(MeshProtocol.isJoinChallenge("0123456789ABCDEF"))
+        assertFalse(MeshProtocol.isJoinChallenge("0123456789abcdeg"))
+        assertFalse(MeshProtocol.isJoinChallenge(gate.challenge.drop(1)))
+        assertFalse(MeshProtocol.isJoinChallenge(""))
+        val announce = MeshProtocol.createAnnouncePacket("abcd1234", "Odd|Name", 80, joinChallenge = gate.challenge)
+        val fields = String(announce, MeshProtocol.HEADER_SIZE, announce.size - MeshProtocol.HEADER_SIZE, Charsets.UTF_8).split("|")
+        assertEquals(gate.challenge, fields.last())
+    }
+
+    @Test fun freshSpeakerIgnoresRecordedMasterTrafficWithoutALiveChallengeEcho() {
+        // Tester finding: a speaker with empty replay state accepted 10 minutes of recorded
+        // master packets. Now nothing is acted on before a ping that echoes its challenge.
+        var clock = now - 5 * 60 * 1_000_000L // recorded 5 minutes ago
+        val master = MeshAuth(key, senderA, AuthCounter { clock })
+        val recorded = listOf(
+            MeshProtocol.createAudioPacket(1L, 0L, ByteArray(16), 0, 16),
+            MeshProtocol.createConfigPacket("BALANCED", "ALL_STEREO"),
+            MeshProtocol.createBeaconPacket("Master", "10.0.0.2", true),
+            MeshProtocol.createSyncPingPacket(1L, ""),
+            MeshProtocol.createSyncPingPacket(2L, "0123456789abcdef") // an older speaker run's challenge
+        ).map { master.seal(it) }
+        val gate = MasterJoinGate(ReplayGuard(clockMicros = { now }))
+        val speaker = auth()
+        recorded.forEach { assertEquals(silentDrop, admit(gate, speaker, it)) }
+        assertNull(gate.lockedSenderId)
+
+        // The live master echoes the current challenge: lock, and the window starts here.
+        clock = now
+        val livePing = master.seal(MeshProtocol.createSyncPingPacket(3L, gate.challenge))
+        assertEquals(MasterJoinGate.Admission.Accepted(newlyLocked = true), admit(gate, speaker, livePing))
+        assertEquals(senderA, gate.lockedSenderId)
+        assertEquals(MasterJoinGate.Admission.Dropped(AuthFailure.REPLAY), admit(gate, speaker, livePing))
+        // Every recording is now far below the window.
+        recorded.forEach { assertEquals(MasterJoinGate.Admission.Dropped(AuthFailure.REPLAY), admit(gate, speaker, it)) }
+        clock = now + 5_000
+        val live = master.seal(MeshProtocol.createAudioPacket(2L, 0L, ByteArray(16), 0, 16))
+        assertEquals(MasterJoinGate.Admission.Accepted(newlyLocked = false), admit(gate, speaker, live))
+    }
+
+    @Test fun lockedSpeakerDropsOtherPairedSendersAndResetNeedsANewEcho() {
+        val gate = MasterJoinGate(ReplayGuard(clockMicros = { now }))
+        val master = auth()
+        val other = auth(sender = 0x7777L, start = now + 10)
+        val firstChallenge = gate.challenge
+        val ping = master.seal(MeshProtocol.createSyncPingPacket(1L, firstChallenge))
+        assertEquals(MasterJoinGate.Admission.Accepted(newlyLocked = true), admit(gate, auth(), ping))
+        // Another device holding the key cannot take over a locked speaker.
+        val otherPing = other.seal(MeshProtocol.createSyncPingPacket(1L, firstChallenge))
+        assertEquals(silentDrop, admit(gate, auth(), otherPing))
+        assertEquals(senderA, gate.lockedSenderId)
+
+        gate.reset() // code changed or a new master IP pinned
+        assertNull(gate.lockedSenderId)
+        assertNotEquals(firstChallenge, gate.challenge)
+        // A ping answering the old challenge (e.g. replayed) no longer gets in.
+        val lateOldEcho = auth(start = now + 20).seal(MeshProtocol.createSyncPingPacket(2L, firstChallenge))
+        assertEquals(silentDrop, admit(gate, auth(), lateOldEcho))
+        val newEcho = other.seal(MeshProtocol.createSyncPingPacket(3L, gate.challenge))
+        assertEquals(MasterJoinGate.Admission.Accepted(newlyLocked = true), admit(gate, auth(), newEcho))
+        assertEquals(0x7777L, gate.lockedSenderId)
+    }
+
+    @Test fun challengeEchoMustMatchExactly() {
+        val gate = MasterJoinGate(ReplayGuard(clockMicros = { now }))
+        val master = auth()
+        listOf(gate.challenge.uppercase(), gate.challenge + "0", gate.challenge.drop(1), " " + gate.challenge.drop(1))
+            .filter { it != gate.challenge }
+            .forEach { assertEquals(it, silentDrop, admit(gate, auth(), master.seal(MeshProtocol.createSyncPingPacket(1L, it)))) }
+        // Right value in a non-ping type does not count either.
+        val chirpLike = master.seal(MeshProtocol.packetWithUtf8Payload(MeshProtocol.TYPE_IDENTIFY_CHIRP, gate.challenge))
+        assertEquals(silentDrop, admit(gate, auth(), chirpLike))
+        assertNull(gate.lockedSenderId)
+    }
+
+    @Test fun staleChallengeEchoIsReportedForClockSkew() {
+        // A live master whose wall clock is 11 minutes off still fails with STALE (UI hint).
+        val gate = MasterJoinGate(ReplayGuard(clockMicros = { now }))
+        val skewed = auth(start = now + 11 * 60 * 1_000_000L)
+        val ping = skewed.seal(MeshProtocol.createSyncPingPacket(1L, gate.challenge))
+        assertEquals(MasterJoinGate.Admission.Dropped(AuthFailure.STALE), admit(gate, auth(), ping))
+        assertNull(gate.lockedSenderId)
+    }
+
     private fun assertThrows(block: () -> Unit) {
         try {
             block()

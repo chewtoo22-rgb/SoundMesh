@@ -286,8 +286,9 @@ class MeshAuth(
  * below the floor and can never be accepted twice.
  *
  * The first packet from a sender must carry a counter within [maxFirstContactSkewMicros]
- * of local wall-clock time, which bounds replay of recordings to a receiver that has just
- * started. Only packets that passed the MAC reach this class, so the sender table can
+ * of local wall-clock time. On a speaker that first packet is also required to answer a
+ * live join challenge ([MasterJoinGate]); on the master this window alone bounds replay of
+ * recorded announces to a master that has just started. Only packets that passed the MAC reach this class, so the sender table can
  * only hold real paired devices; [maxSenders] bounds it anyway.
  */
 class ReplayGuard(
@@ -354,4 +355,86 @@ class ReplayGuard(
     }
 
     @Synchronized fun clear() = windows.clear()
+}
+
+/**
+ * Speaker-side admission of authenticated master packets: a live join challenge, then a
+ * lock on the master's authenticated sender id, then the [ReplayGuard].
+ *
+ * Why a challenge: a speaker with no replay state (app just started, code just entered,
+ * new pinned IP) cannot tell a recording from live traffic by counters alone, because
+ * every counter inside the first-contact window looks fresh. A LAN device without the
+ * code could otherwise replay up to 10 minutes of recorded master traffic (audio,
+ * volume, play state, tuning) to it. So until it is locked, a speaker acts on nothing
+ * except a TYPE_SYNC_PING whose payload echoes [challenge], a random value it sends in
+ * its own sealed announces and replaces on every [reset]. Only a master that holds the
+ * key and is running now can seal a ping carrying the current value; recordings carry an
+ * older value or none. The replay window then starts at that ping's counter, so recorded
+ * packets more than the reorder window (2 s) older are rejected as REPLAY.
+ *
+ * Only call [admit] for packets that passed [MeshAuth.open] and are master-to-speaker
+ * types, so unauthenticated traffic never reaches the lock or the replay state.
+ */
+class MasterJoinGate(
+    private val replayGuard: ReplayGuard = ReplayGuard(),
+    private val random: SecureRandom = SecureRandom()
+) {
+    sealed class Admission {
+        /** Act on the packet. [newlyLocked]: this packet made the speaker lock onto its sender. */
+        data class Accepted(val newlyLocked: Boolean) : Admission()
+
+        /** Drop it. [reason] is null for silent drops (no challenge echo yet, another sender). */
+        data class Dropped(val reason: AuthFailure?) : Admission()
+    }
+
+    /** The authenticated sender id of the locked master, or null while joining. */
+    @Volatile var lockedSenderId: Long? = null
+        private set
+
+    @Volatile private var challengeBytes: ByteArray = newChallenge()
+
+    /** The value to put in announces: [MeshProtocol.JOIN_CHALLENGE_LENGTH] lower-case hex digits. */
+    val challenge: String get() = String(challengeBytes, Charsets.US_ASCII)
+
+    /** Forget the master and all replay state, and pick a new challenge. */
+    @Synchronized fun reset() {
+        lockedSenderId = null
+        challengeBytes = newChallenge()
+        replayGuard.clear()
+    }
+
+    @Synchronized fun admit(
+        type: Byte,
+        senderId: Long,
+        authSeq: Long,
+        data: ByteArray,
+        payloadOffset: Int,
+        payloadLength: Int
+    ): Admission {
+        val locked = lockedSenderId
+        if (locked == null) {
+            if (type != MeshProtocol.TYPE_SYNC_PING || !echoesChallenge(data, payloadOffset, payloadLength)) {
+                return Admission.Dropped(null)
+            }
+        } else if (senderId != locked) {
+            return Admission.Dropped(null)
+        }
+        replayGuard.check(senderId, authSeq)?.let { return Admission.Dropped(it) }
+        if (locked != null) return Admission.Accepted(newlyLocked = false)
+        lockedSenderId = senderId
+        return Admission.Accepted(newlyLocked = true)
+    }
+
+    private fun echoesChallenge(data: ByteArray, offset: Int, length: Int): Boolean {
+        val expected = challengeBytes
+        if (length != expected.size || offset < 0 || offset > data.size - length) return false
+        // Not secret (it travels in announces), so a plain comparison is fine.
+        for (i in expected.indices) if (data[offset + i] != expected[i]) return false
+        return true
+    }
+
+    private fun newChallenge(): ByteArray =
+        java.lang.Long.toHexString(random.nextLong())
+            .padStart(MeshProtocol.JOIN_CHALLENGE_LENGTH, '0')
+            .toByteArray(Charsets.US_ASCII)
 }

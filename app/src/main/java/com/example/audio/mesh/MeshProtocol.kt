@@ -71,6 +71,21 @@ object MeshProtocol {
     const val MAX_PACKET_SIZE = HEADER_SIZE + AUDIO_PAYLOAD_SIZE + AUTH_TRAILER_SIZE + 64
     const val MAX_PAYLOAD_LENGTH = 32_000 // soft cap for text control packets
 
+    /** Hex digits in a speaker's join challenge (a random 64-bit value, see MasterJoinGate). */
+    const val JOIN_CHALLENGE_LENGTH = 16
+
+    /** True for exactly [JOIN_CHALLENGE_LENGTH] lower-case hex digits. */
+    fun isJoinChallenge(value: String): Boolean =
+        value.length == JOIN_CHALLENGE_LENGTH && value.all { it in '0'..'9' || it in 'a'..'f' }
+
+    /**
+     * Master to one speaker, unicast. The payload echoes the join challenge from that
+     * speaker's latest announce (empty if none yet); an unlocked speaker only accepts a
+     * master after a ping that echoes its current challenge.
+     */
+    fun createSyncPingPacket(seq: Long, joinChallenge: String): ByteArray =
+        packetWithUtf8Payload(TYPE_SYNC_PING, joinChallenge, seq = seq)
+
     data class Header(
         val type: Byte,
         val flags: Byte,
@@ -241,7 +256,9 @@ object MeshProtocol {
         volumePercent: Int = 90,
         isMuted: Boolean = false,
         channel: String = "STEREO_ALL",
-        deviceModel: String = "Satellite Speaker"
+        deviceModel: String = "Satellite Speaker",
+        /** Last field so a '|' in a device name cannot shift it; the master echoes it in pings. */
+        joinChallenge: String = ""
     ): ByteArray {
         val payload = listOf(
             speakerId,
@@ -253,7 +270,8 @@ object MeshProtocol {
             volumePercent.toString(),
             isMuted.toString(),
             channel,
-            deviceModel
+            deviceModel,
+            joinChallenge
         ).joinToString("|")
         return packetWithUtf8Payload(TYPE_ANNOUNCE_SPEAKER, payload)
     }

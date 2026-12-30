@@ -61,8 +61,22 @@ speaker locked onto a master drops packets that claim another `senderId` (both b
 any crypto); (2) length/magic/version/flags and exact-length checks; (3) HMAC compared
 in constant time; (4) message type must be one the role accepts (a speaker only takes
 master messages, the master only announce/pong), and a locked speaker re-checks the
-now-authenticated `senderId`; (5) replay check; (6) only then may the packet lock the
-speaker onto its master or change any state.
+now-authenticated `senderId`; (5) a speaker that is not locked yet drops everything except
+a sync ping that echoes its current join challenge (below); (6) replay check; (7) only then
+may the packet lock the speaker onto its master or change any state.
+
+**Join challenge.** Counters alone cannot tell a recording from live traffic on a speaker
+that has no replay state yet (app just started, code just entered, new master IP pinned):
+any counter inside the first-contact window looks fresh. So each speaker picks a random
+64-bit challenge (16 lower-case hex digits) whenever it starts joining, sends it as the
+last field of its sealed announces, and acts on nothing from a master until it gets a
+sealed `TYPE_SYNC_PING` whose payload is exactly that challenge. The master stores the
+latest challenge from each speaker's authenticated announce and echoes it in the unicast
+ping it sends that speaker every 1.5 s. Only a master that holds the key and runs now
+can seal such a ping, and a recording carries an older challenge or none. The speaker
+then locks onto that ping's `senderId`, and its replay window starts at that ping's
+counter, so recorded packets more than 2 seconds older are refused. Joining therefore
+takes one announce plus one ping (up to about 3.5 s). The challenge is not secret.
 
 **Replay protection.** `authSeq` is `max(previous + 1, wall-clock microseconds)` on the
 sender (one counter per process), so it rises with every packet and keeps rising across
@@ -72,8 +86,8 @@ on Wi-Fi, so receivers accept any counter that is at most 2 seconds (2,000,000 u
 behind the highest one seen from that `senderId` and is not one already accepted. The
 last 512 accepted counters per sender are remembered exactly; anything older than those
 is below a floor and refused, so no counter is ever accepted twice. The first packet from a
-sender must be within 10 minutes of the receiver's wall clock, which limits replay of
-old recordings to a speaker that has just started. Duplicates are dropped silently,
+sender must also be within 10 minutes of the receiver's wall clock (on a speaker that is
+the challenge-answering ping). Duplicates are dropped silently,
 because the master gets each announce by both unicast and multicast.
 
 **Versioning and mixed meshes.** 1.1 packets have flags `0` (version 0); 1.2 drops them
@@ -87,7 +101,11 @@ read by anyone on the LAN. The key is shared, so any paired phone could act as a
 master. A master whose wall clock moved backwards across a restart is ignored by a
 running speaker until its clock passes the last counter seen (restart the speaker to
 reset). A packet that was lost on its way can be injected by someone who captured it
-for up to 2 seconds, the same as a late delivery. HMAC adds 48 bytes and one SHA-256
+for up to 2 seconds, the same as a late delivery. The master has no join challenge: a
+master that has just started accepts a speaker announce recorded in the last 10 minutes
+and sends that speaker's pings, clock sync and tuning to the address it came from until
+the speaker's next real announce (every 2 s). This cannot make any phone play or obey
+anything; it only delays that speaker's sync for a moment. HMAC adds 48 bytes and one SHA-256
 pass per packet (2118-byte audio frames).
 
 ## Message types
@@ -95,9 +113,9 @@ pass per packet (2118-byte audio frames).
 | Code | Name | Payload |
 |------|------|---------|
 | `0x01` | `TYPE_AUDIO_DATA` | Raw interleaved stereo PCM 16-bit LE frames |
-| `0x02` | `TYPE_SYNC_PING` | Sync probe |
+| `0x02` | `TYPE_SYNC_PING` | Sync probe, unicast; payload is the target speaker's join challenge (16 hex digits) or empty |
 | `0x03` | `TYPE_SYNC_PONG` | `speakerId|speakerReceiveNanos|speakerSendNanos`; header echoes ping sequence/send time |
-| `0x04` | `TYPE_ANNOUNCE_SPEAKER` | `id\|name\|battery\|…` pipe fields |
+| `0x04` | `TYPE_ANNOUNCE_SPEAKER` | `id\|name\|battery\|…\|deviceModel\|joinChallenge` pipe fields (challenge always last) |
 | `0x05` | `TYPE_MASTER_BEACON` | `name\|ip\|isPlaying` |
 | `0x06` | `TYPE_COMMAND_VOLUME` | Volume command |
 | `0x07` | `TYPE_COMMAND_PLAYSTATE` | Play / pause |

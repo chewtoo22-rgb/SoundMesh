@@ -41,6 +41,8 @@ class MeshAudioBroadcaster(
     private val pingSequence = AtomicLong(0)
     private val sessionId = UUID.randomUUID().toString()
     private val clockFilters = ConcurrentHashMap<String, ClockSync.Filter>()
+    /** Each speaker's latest join challenge (from its authenticated announce), echoed in pings. */
+    private val speakerChallenges = ConcurrentHashMap<String, String>()
     private val replayGuard = ReplayGuard()
     private val lastAuthReportNanos = ConcurrentHashMap<AuthFailure, Long>()
 
@@ -56,6 +58,7 @@ class MeshAudioBroadcaster(
             registeredSpeakers.values.forEach { onSpeakerDiscovered(it.copy(isConnected = false)) }
             registeredSpeakers.clear()
             clockFilters.clear()
+            speakerChallenges.clear()
         }
 
     /** Returns the v2 packet to send, or null when unpaired (send nothing). */
@@ -309,6 +312,10 @@ class MeshAudioBroadcaster(
                             )
 
                             if (registeredSpeakers.size < 10 || registeredSpeakers.containsKey(id)) {
+                                // Last field, so a '|' inside a device name cannot shift it.
+                                info.lastOrNull()
+                                    ?.takeIf { info.size >= 11 && MeshProtocol.isJoinChallenge(it) }
+                                    ?.let { speakerChallenges[id] = it }
                                 registeredSpeakers[id] = speaker
                                 onSpeakerDiscovered(speaker)
                             }
@@ -357,6 +364,7 @@ class MeshAudioBroadcaster(
                     registeredSpeakers.values.filter { now - it.lastSeenTimestamp > 8_000 }.forEach { expired ->
                         registeredSpeakers.remove(expired.id)
                         clockFilters.remove(expired.id)
+                        speakerChallenges.remove(expired.id)
                         onSpeakerDiscovered(expired.copy(isConnected = false))
                     }
                     // Unpaired masters stay silent; the ViewModel always pairs before start().
@@ -370,8 +378,10 @@ class MeshAudioBroadcaster(
                         try {
                             val ip = InetAddress.getByName(speaker.ipAddress)
                             broadcastSocket?.send(DatagramPacket(sessionBytes, sessionBytes.size, ip, speaker.port))
-                            val pingBytes = seal(MeshProtocol.packetWithUtf8Payload(
-                                MeshProtocol.TYPE_SYNC_PING, "", seq = pingSequence.incrementAndGet())) ?: return@forEach
+                            // Echo the speaker's join challenge: a freshly started speaker accepts
+                            // this master only after such a ping, never from recorded traffic.
+                            val pingBytes = seal(MeshProtocol.createSyncPingPacket(
+                                pingSequence.incrementAndGet(), speakerChallenges[speaker.id] ?: "")) ?: return@forEach
                             val packet = DatagramPacket(pingBytes, pingBytes.size, ip, speaker.port)
                             broadcastSocket?.send(packet)
                         } catch (_: Exception) {}
@@ -575,6 +585,7 @@ class MeshAudioBroadcaster(
 
     fun removeSpeaker(speakerId: String) {
         registeredSpeakers.remove(speakerId)
+        speakerChallenges.remove(speakerId)
     }
 
     fun sendChirp(speakerId: String) {

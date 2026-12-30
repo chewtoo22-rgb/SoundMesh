@@ -6,7 +6,8 @@ are still pending. Record phone model, Android version, network and audio route.
 
 ## Install and baseline
 
-1. Install SoundMesh-1.1.0.apk on every test phone. The launcher says SoundMesh Test;
+1. Install the build's APK on every test phone (SoundMesh-1.2.0.apk, versionCode 3, for
+   the pairing build; 1.2 does not talk to 1.1). The launcher says SoundMesh Test;
    its separate `.test` app ID keeps the existing SoundMesh installation intact.
 2. Stop any older SoundMesh instance so it does not compete for the same UDP ports.
 3. Put two phones on the same Wi-Fi or hotspot. Avoid guest/client-isolated networks.
@@ -50,7 +51,8 @@ are still pending. Record phone model, Android version, network and audio route.
 - Fresh install on master and speaker. The speaker shows "Pair with a master" and
   stays silent until a code is entered; Master > Pair Satellite Speakers shows a code.
 - Enter the code on the speaker (try lower case and without dashes). It should connect
-  and play. Note any change in sync/echo versus 1.1 at the same latency mode.
+  within about 4 seconds (it waits for the master's ping that answers its join
+  challenge) and play. Note any change in sync/echo versus 1.1 at the same latency mode.
 - Enter a wrong code: the speaker should say the pairing code does not match and
   never play. Fix the code and confirm it connects without restarting.
 - With a paired mesh playing, tap New code on the master and confirm: all speakers drop.
