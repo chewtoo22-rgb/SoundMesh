@@ -290,20 +290,30 @@ class MeshAuth(
  * live join challenge ([MasterJoinGate]); on the master this window alone bounds replay of
  * recorded announces to a master that has just started. Only packets that passed the MAC reach this class, so the sender table can
  * only hold real paired devices; [maxSenders] bounds it anyway.
+ *
+ * When [idleResetNanos] is positive, a sender with no accepted packet for that long
+ * (monotonic time) is forgotten and its next packet is first contact again. Without
+ * this, a sender whose counter went backwards across a restart (its wall clock was
+ * stepped back) would be refused as REPLAY for as long as this receiver runs. The
+ * master uses it; a speaker instead re-joins through [MasterJoinGate.reset].
  */
 class ReplayGuard(
     private val maxSenders: Int = 32,
     private val maxFirstContactSkewMicros: Long = 10L * 60L * 1_000_000L,
     private val reorderWindowMicros: Long = 2_000_000L,
     private val historySize: Int = 512,
-    private val clockMicros: () -> Long = { System.currentTimeMillis() * 1_000L }
+    private val clockMicros: () -> Long = { System.currentTimeMillis() * 1_000L },
+    private val idleResetNanos: Long = 0L,
+    private val monotonicNanos: () -> Long = System::nanoTime
 ) {
     init {
         require(maxSenders > 0 && historySize > 0 && reorderWindowMicros >= 0 && maxFirstContactSkewMicros >= 0)
+        require(idleResetNanos >= 0)
     }
 
     private inner class Window(first: Long) {
         var highest = first
+        var lastAcceptedNanos = monotonicNanos()
         /** Every counter at or below this is rejected. */
         var floor = first - reorderWindowMicros - 1
         val history = LongArray(historySize)
@@ -335,12 +345,15 @@ class ReplayGuard(
 
     /** Returns null when accepted (and records the counter), or the failure reason. */
     @Synchronized fun check(senderId: Long, authSeq: Long): AuthFailure? {
-        val w = windows[senderId]
+        val w = windows[senderId]?.takeUnless {
+            idleResetNanos > 0 && monotonicNanos() - it.lastAcceptedNanos > idleResetNanos
+        }
         if (w == null) {
             val now = clockMicros()
             if (authSeq < now - maxFirstContactSkewMicros || authSeq > now + maxFirstContactSkewMicros) {
                 return AuthFailure.STALE
             }
+            windows.remove(senderId)
             if (windows.size >= maxSenders) {
                 val it = windows.entries.iterator()
                 it.next()
@@ -351,6 +364,7 @@ class ReplayGuard(
         }
         if (authSeq <= w.floor || w.seen(authSeq)) return AuthFailure.REPLAY
         w.record(authSeq)
+        w.lastAcceptedNanos = monotonicNanos()
         return null
     }
 

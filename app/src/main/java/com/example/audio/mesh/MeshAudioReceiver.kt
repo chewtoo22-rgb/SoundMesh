@@ -249,6 +249,15 @@ class MeshAudioReceiver(
                 try {
                     if (masterConnected && System.nanoTime() - lastMasterPacketNanos > 8_000_000_000L) {
                         masterConnected = false
+                        // Join again from scratch (new challenge, no lock, no replay state).
+                        // Otherwise a master whose counter went backwards across a restart
+                        // (wall clock stepped back) would be dropped as REPLAY until this
+                        // speaker restarts. Re-joining still needs a live, keyed master.
+                        joinGate.reset()
+                        if (masterLearnedFromPacket) {
+                            masterLearnedFromPacket = false
+                            masterIp = null
+                        }
                         resetTimeline()
                         onDisconnectedFromMaster()
                     }

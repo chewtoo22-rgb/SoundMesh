@@ -66,7 +66,8 @@ a sync ping that echoes its current join challenge (below); (6) replay check; (7
 may the packet lock the speaker onto its master or change any state.
 
 **Join challenge.** Counters alone cannot tell a recording from live traffic on a speaker
-that has no replay state yet (app just started, code just entered, new master IP pinned):
+that has no replay state yet (app just started, code just entered, new master IP pinned,
+or no accepted master packet for 8 s):
 any counter inside the first-contact window looks fresh. So each speaker picks a random
 64-bit challenge (16 lower-case hex digits) whenever it starts joining, sends it as the
 last field of its sealed announces, and acts on nothing from a master until it gets a
@@ -98,12 +99,14 @@ unpaired speaker, newer protocol version, and a sender clock more than 10 minute
 
 **Limits.** This is authentication, not encryption: audio and telemetry can still be
 read by anyone on the LAN. The key is shared, so any paired phone could act as a
-master. A master whose wall clock moved backwards across a restart is ignored by a
-running speaker until its clock passes the last counter seen (restart the speaker to
-reset). A packet that was lost on its way can be injected by someone who captured it
+master. A sender whose wall clock was stepped back across a restart has counters below
+what its peers saw; a speaker re-joins from scratch (new challenge) after 8 s without an
+accepted master packet, and the master forgets a speaker's counter after 30 s without an
+accepted packet from it, so both recover on their own. A packet that was lost on its way can be injected by someone who captured it
 for up to 2 seconds, the same as a late delivery. The master has no join challenge: a
 master that has just started accepts a speaker announce recorded in the last 10 minutes
-and sends that speaker's pings, clock sync and tuning to the address it came from until
+(as does a running master for a speaker it has not heard from for 30 s) and sends that
+speaker's pings, clock sync and tuning to the address it came from until
 the speaker's next real announce (every 2 s). This cannot make any phone play or obey
 anything; it only delays that speaker's sync for a moment. HMAC adds 48 bytes and one SHA-256
 pass per packet (2118-byte audio frames).

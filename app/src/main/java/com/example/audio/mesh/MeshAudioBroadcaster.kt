@@ -43,7 +43,9 @@ class MeshAudioBroadcaster(
     private val clockFilters = ConcurrentHashMap<String, ClockSync.Filter>()
     /** Each speaker's latest join challenge (from its authenticated announce), echoed in pings. */
     private val speakerChallenges = ConcurrentHashMap<String, String>()
-    private val replayGuard = ReplayGuard()
+    // Forget a speaker's counter after 30 s without an accepted packet, so a speaker whose
+    // clock was stepped back across a restart can join again without restarting the master.
+    private val replayGuard = ReplayGuard(idleResetNanos = 30_000_000_000L)
     private val lastAuthReportNanos = ConcurrentHashMap<AuthFailure, Long>()
 
     /**

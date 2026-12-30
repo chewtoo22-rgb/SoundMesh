@@ -272,6 +272,31 @@ class MeshAuthTest {
         assertEquals(AuthFailure.REPLAY, g.check(m, Long.MIN_VALUE))
     }
 
+    @Test fun idleSenderIsForgottenSoACounterThatWentBackwardsCanRejoin() {
+        // A sender restarted after its wall clock was stepped back: its new counters sit
+        // below the floor. With idle reset (master side) it gets back in once it has had
+        // no accepted packet for the idle period; until then it is still refused.
+        var mono = 0L
+        val g = ReplayGuard(clockMicros = { now }, idleResetNanos = 30_000_000_000L, monotonicNanos = { mono })
+        assertNull(g.check(m, now))
+        assertNull(g.check(m, now + 5_000_000))
+        mono = 20_000_000_000L
+        assertEquals(AuthFailure.REPLAY, g.check(m, now - 3_000_000)) // regressed, not idle yet
+        mono = 35_000_000_001L // 30 s + 1 ns after the last *accepted* packet (REPLAYs don't count)
+        assertEquals(AuthFailure.STALE, g.check(m, now - 11L * 60 * 1_000_000)) // still needs freshness
+        assertNull(g.check(m, now - 3_000_000))
+        assertEquals(AuthFailure.REPLAY, g.check(m, now - 3_000_000))
+        assertNull(g.check(m, now - 2_999_000))
+    }
+
+    @Test fun idleResetIsOffByDefault() {
+        var mono = 0L
+        val g = ReplayGuard(clockMicros = { now }, monotonicNanos = { mono })
+        assertNull(g.check(m, now))
+        mono = Long.MAX_VALUE / 2
+        assertEquals(AuthFailure.REPLAY, g.check(m, now))
+    }
+
     @Test fun senderTableIsBoundedAndEvictsLeastRecent() {
         val g = ReplayGuard(maxSenders = 2, clockMicros = { now })
         assertNull(g.check(1L, now))
