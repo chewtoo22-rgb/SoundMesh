@@ -282,7 +282,9 @@ class MeshAuthTest {
         assertNull(g.check(m, now + 5_000_000))
         mono = 20_000_000_000L
         assertEquals(AuthFailure.REPLAY, g.check(m, now - 3_000_000)) // regressed, not idle yet
-        mono = 35_000_000_001L // 30 s + 1 ns after the last *accepted* packet (REPLAYs don't count)
+        mono = 30_000_000_000L // exactly 30 s after the last *accepted* packet: not yet
+        assertEquals(AuthFailure.REPLAY, g.check(m, now - 3_000_000)) // REPLAYs don't refresh it
+        mono = 30_000_000_001L
         assertEquals(AuthFailure.STALE, g.check(m, now - 11L * 60 * 1_000_000)) // still needs freshness
         assertNull(g.check(m, now - 3_000_000))
         assertEquals(AuthFailure.REPLAY, g.check(m, now - 3_000_000))
@@ -443,6 +445,62 @@ class MeshAuthTest {
         val ping = skewed.seal(MeshProtocol.createSyncPingPacket(1L, gate.challenge))
         assertEquals(MasterJoinGate.Admission.Dropped(AuthFailure.STALE), admit(gate, auth(), ping))
         assertNull(gate.lockedSenderId)
+    }
+
+    @Test fun recordingFromBeforeAClockStepBackIsRefusedAfterReJoin() {
+        // The master restarts with its wall clock 60 s behind and the speaker re-joins after
+        // its 8 s timeout. Recordings of the old run carry counters above the live master's.
+        var mono = 0L
+        val gate = MasterJoinGate(ReplayGuard(clockMicros = { now }), monotonicMicros = { mono })
+        var clock = now
+        val oldRun = MeshAuth(key, senderA, AuthCounter { clock })
+        val speaker = auth()
+        assertEquals(MasterJoinGate.Admission.Accepted(newlyLocked = true),
+            admit(gate, speaker, oldRun.seal(MeshProtocol.createSyncPingPacket(1L, gate.challenge))))
+        val recorded = (1..30).map { i ->
+            clock = now + i * 1_000_000L
+            mono = i * 1_000_000L
+            oldRun.seal(MeshProtocol.createConfigPacket("BASS_BOOST", "ALL_STEREO"))
+        }
+        recorded.forEach { assertEquals(MasterJoinGate.Admission.Accepted(newlyLocked = false), admit(gate, speaker, it)) }
+
+        mono += 40_000_000L
+        gate.reset() // 8 s master timeout
+        var liveClock = now - 20_000_000L // restarted 40 s later, clock 60 s behind
+        val newRun = MeshAuth(key, senderA, AuthCounter { liveClock })
+        assertEquals(MasterJoinGate.Admission.Accepted(newlyLocked = true),
+            admit(gate, speaker, newRun.seal(MeshProtocol.createSyncPingPacket(1L, gate.challenge))))
+        recorded.forEach { assertEquals(MasterJoinGate.Admission.Dropped(AuthFailure.REPLAY), admit(gate, speaker, it)) }
+        liveClock += 10_000
+        mono += 10_000
+        assertEquals(MasterJoinGate.Admission.Accepted(newlyLocked = false),
+            admit(gate, speaker, newRun.seal(MeshProtocol.createAudioPacket(2L, 0L, ByteArray(16), 0, 16))))
+    }
+
+    @Test fun ceilingFollowsMonotonicTimeAndLiveEchoes() {
+        var mono = 0L
+        val gate = MasterJoinGate(ReplayGuard(clockMicros = { now }), monotonicMicros = { mono })
+        var clock = now
+        val master = MeshAuth(key, senderA, AuthCounter { clock })
+        val speaker = auth()
+        fun audio() = admit(gate, speaker, master.seal(MeshProtocol.createAudioPacket(1L, 0L, ByteArray(16), 0, 16)))
+        assertEquals(MasterJoinGate.Admission.Accepted(newlyLocked = true),
+            admit(gate, speaker, master.seal(MeshProtocol.createSyncPingPacket(1L, gate.challenge))))
+        clock = now + 1_900_000 // up to 2 s ahead is fine (delivery jitter)
+        assertEquals(MasterJoinGate.Admission.Accepted(newlyLocked = false), audio())
+        clock = now + 2_500_000
+        assertEquals(MasterJoinGate.Admission.Dropped(AuthFailure.REPLAY), audio())
+        mono = 1_000_000 // a second later locally, that counter is plausible
+        assertEquals(MasterJoinGate.Admission.Accepted(newlyLocked = false), audio())
+        // The master's clock steps forward 60 s: other packets wait for the next live echo.
+        clock = now + 61_000_000
+        assertEquals(MasterJoinGate.Admission.Dropped(AuthFailure.REPLAY), audio())
+        // A ping that does not echo the current challenge does not move the ceiling.
+        assertEquals(MasterJoinGate.Admission.Dropped(AuthFailure.REPLAY),
+            admit(gate, speaker, master.seal(MeshProtocol.createSyncPingPacket(2L, "0123456789abcdef"))))
+        assertEquals(MasterJoinGate.Admission.Accepted(newlyLocked = false),
+            admit(gate, speaker, master.seal(MeshProtocol.createSyncPingPacket(3L, gate.challenge))))
+        assertEquals(MasterJoinGate.Admission.Accepted(newlyLocked = false), audio())
     }
 
     private fun assertThrows(block: () -> Unit) {

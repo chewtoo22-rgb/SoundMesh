@@ -386,13 +386,28 @@ class ReplayGuard(
  * older value or none. The replay window then starts at that ping's counter, so recorded
  * packets more than the reorder window (2 s) older are rejected as REPLAY.
  *
+ * Ceiling: a counter can also be *above* the live one. A master restarted after its wall
+ * clock was stepped back starts below the counters it used before, so after a re-join a
+ * recording from before the restart would look newer than live traffic, be accepted and
+ * push the window past the live master. So every packet that is not a live challenge
+ * echo must also stay within [maxAheadMicros] of the newest live echo's counter, advanced
+ * by local monotonic time since then. Live echoes (sealed, current challenge, not
+ * replayed) are exempt and move the ceiling, so a forward clock step on the master costs
+ * at most one ping period (1.5 s).
+ *
  * Only call [admit] for packets that passed [MeshAuth.open] and are master-to-speaker
  * types, so unauthenticated traffic never reaches the lock or the replay state.
  */
 class MasterJoinGate(
     private val replayGuard: ReplayGuard = ReplayGuard(),
-    private val random: SecureRandom = SecureRandom()
+    private val random: SecureRandom = SecureRandom(),
+    private val maxAheadMicros: Long = 2_000_000L,
+    private val monotonicMicros: () -> Long = { System.nanoTime() / 1_000L }
 ) {
+    init {
+        require(maxAheadMicros >= 0)
+    }
+
     sealed class Admission {
         /** Act on the packet. [newlyLocked]: this packet made the speaker lock onto its sender. */
         data class Accepted(val newlyLocked: Boolean) : Admission()
@@ -407,6 +422,9 @@ class MasterJoinGate(
 
     @Volatile private var challengeBytes: ByteArray = newChallenge()
 
+    /** Largest (counter - local monotonic µs) of an accepted live challenge echo; null while joining. */
+    private var liveOffsetMicros: Long? = null
+
     /** The value to put in announces: [MeshProtocol.JOIN_CHALLENGE_LENGTH] lower-case hex digits. */
     val challenge: String get() = String(challengeBytes, Charsets.US_ASCII)
 
@@ -414,6 +432,7 @@ class MasterJoinGate(
     @Synchronized fun reset() {
         lockedSenderId = null
         challengeBytes = newChallenge()
+        liveOffsetMicros = null
         replayGuard.clear()
     }
 
@@ -426,14 +445,23 @@ class MasterJoinGate(
         payloadLength: Int
     ): Admission {
         val locked = lockedSenderId
+        val echo = type == MeshProtocol.TYPE_SYNC_PING && echoesChallenge(data, payloadOffset, payloadLength)
         if (locked == null) {
-            if (type != MeshProtocol.TYPE_SYNC_PING || !echoesChallenge(data, payloadOffset, payloadLength)) {
-                return Admission.Dropped(null)
-            }
+            if (!echo) return Admission.Dropped(null)
         } else if (senderId != locked) {
             return Admission.Dropped(null)
+        } else if (!echo) {
+            val offset = liveOffsetMicros
+            // Newer than live traffic can be: a recording from before a clock step-back.
+            if (offset != null && authSeq > offset + monotonicMicros() + maxAheadMicros) {
+                return Admission.Dropped(AuthFailure.REPLAY)
+            }
         }
         replayGuard.check(senderId, authSeq)?.let { return Admission.Dropped(it) }
+        if (echo) {
+            val offset = authSeq - monotonicMicros()
+            liveOffsetMicros = liveOffsetMicros?.let { maxOf(it, offset) } ?: offset
+        }
         if (locked != null) return Admission.Accepted(newlyLocked = false)
         lockedSenderId = senderId
         return Admission.Accepted(newlyLocked = true)

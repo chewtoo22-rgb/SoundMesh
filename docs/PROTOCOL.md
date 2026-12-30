@@ -78,6 +78,11 @@ can seal such a ping, and a recording carries an older challenge or none. The sp
 then locks onto that ping's `senderId`, and its replay window starts at that ping's
 counter, so recorded packets more than 2 seconds older are refused. Joining therefore
 takes one announce plus one ping (up to about 3.5 s). The challenge is not secret.
+A recording can also be *newer* than live traffic: a master restarted after its wall
+clock was stepped back counts from below what it sent before. So a speaker also refuses
+any packet whose counter is more than 2 seconds ahead of the newest live challenge echo's
+counter plus the local (monotonic) time elapsed since it. Live echoes move that ceiling,
+so a forward clock step on the master costs at most one ping period (1.5 s).
 
 **Replay protection.** `authSeq` is `max(previous + 1, wall-clock microseconds)` on the
 sender (one counter per process), so it rises with every packet and keeps rising across
@@ -102,13 +107,16 @@ read by anyone on the LAN. The key is shared, so any paired phone could act as a
 master. A sender whose wall clock was stepped back across a restart has counters below
 what its peers saw; a speaker re-joins from scratch (new challenge) after 8 s without an
 accepted master packet, and the master forgets a speaker's counter after 30 s without an
-accepted packet from it, so both recover on their own. A packet that was lost on its way can be injected by someone who captured it
-for up to 2 seconds, the same as a late delivery. The master has no join challenge: a
-master that has just started accepts a speaker announce recorded in the last 10 minutes
-(as does a running master for a speaker it has not heard from for 30 s) and sends that
-speaker's pings, clock sync and tuning to the address it came from until
-the speaker's next real announce (every 2 s). This cannot make any phone play or obey
-anything; it only delays that speaker's sync for a moment. HMAC adds 48 bytes and one SHA-256
+accepted packet from it, so both recover on their own (recordings from before the
+step are refused by the ceiling above). A packet that was lost on its way can be
+injected by someone who captured it for up to 2 seconds, the same as a late delivery.
+The master has no join challenge: a master that has just started accepts a speaker
+announce recorded in the last 10 minutes (as does a running master for a speaker it has
+not heard from for 30 s) and sends that speaker's pings, clock sync and tuning to the
+address it came from until the speaker's next real announce (every 2 s). If that speaker
+is switched off, the recorded announces can keep a stale entry for it in the master's
+list for as long as the recording runs. This cannot make any phone play or obey
+anything: the pings carry an old challenge, and tuning and clock sync name that speaker. HMAC adds 48 bytes and one SHA-256
 pass per packet (2118-byte audio frames).
 
 ## Message types
